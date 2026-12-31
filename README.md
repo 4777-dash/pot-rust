@@ -2,9 +2,8 @@
 
 基于 Rust (`eframe` / `egui` OpenGL 后端) + 动态加载 `libmpv-2.dll` 构建的轻量级 **PotPlayer 风格**本地音视频播放器。
 
-## 已实现功能（MVP + 硬件解码）
+## 可以做什么
 
-- **暗黑 PotPlayer 风界面**：黑曜石底色 + 经典琥珀金强调色，自动加载 Windows 中文字体（微软雅黑 / 黑体 / 宋体）。
 - **OpenGL FBO 嵌入渲染**：通过 `libmpv` Render API (`opengl`) 渲染到离屏 FBO，再 `glBlitFramebuffer` 精准合成至主视口，确保 OSD、右键菜单、播放列表和控制栏均可无遮挡叠加在视频画面上。
 - **硬件解码支持**：默认启用 `auto-copy` 自动硬解，支持一键切换：
   - `自动硬解 (auto-copy)`
@@ -19,7 +18,7 @@
 - **配置持久化**：自动保存音量、静音、倍速、硬解模式、循环模式、置顶、列表显隐、上次目录及播放列表至 `%APPDATA%\PotRust\config.json`。
 - **命令行打开**：支持 `pot-rust.exe "video.mp4"` 直接启动并播放。
 
-## 快捷键一览（对齐 PotPlayer）
+## 快捷键一览
 
 | 快捷键 | 功能 |
 | --- | --- |
