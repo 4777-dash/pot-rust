@@ -20,11 +20,22 @@ pub enum ShortcutAction {
     OpenFolder,
     PrevTrack,
     NextTrack,
+    // v0.2 additions
+    CycleSubTrack,
+    CycleAudioTrack,
+    ToggleSubVisibility,
+    SubDelayDelta(f64),
+    ResetSubDelay,
+    LoadExternalSub,
+    SetLoopA,
+    SetLoopB,
+    ClearLoop,
+    Screenshot,
+    Rotate90,
 }
 
 /// Maps keyboard input to classic PotPlayer-compatible shortcuts.
 pub fn poll_shortcut(ctx: &egui::Context) -> Option<ShortcutAction> {
-    // Don't hijack typing inside playlist search input
     if ctx.wants_keyboard_input() {
         return None;
     }
@@ -32,6 +43,7 @@ pub fn poll_shortcut(ctx: &egui::Context) -> Option<ShortcutAction> {
     ctx.input(|input| {
         let ctrl = input.modifiers.ctrl || input.modifiers.command;
         let shift = input.modifiers.shift;
+        let alt = input.modifiers.alt;
 
         if ctrl && input.key_pressed(Key::O) {
             return Some(ShortcutAction::OpenFile);
@@ -45,11 +57,26 @@ pub fn poll_shortcut(ctx: &egui::Context) -> Option<ShortcutAction> {
         if ctrl && input.key_pressed(Key::H) {
             return Some(ShortcutAction::CycleHwdec);
         }
+        if ctrl && (input.key_pressed(Key::E) || input.key_pressed(Key::S)) {
+            return Some(ShortcutAction::Screenshot);
+        }
+        if ctrl && input.key_pressed(Key::R) {
+            return Some(ShortcutAction::Rotate90);
+        }
+        if alt && input.key_pressed(Key::A) {
+            return Some(ShortcutAction::CycleAudioTrack);
+        }
+        if alt && input.key_pressed(Key::O) {
+            return Some(ShortcutAction::LoadExternalSub);
+        }
+        if alt && input.key_pressed(Key::Enter) {
+            return Some(ShortcutAction::ToggleFullscreen);
+        }
 
         if input.key_pressed(Key::Space) {
             return Some(ShortcutAction::TogglePause);
         }
-        if input.key_pressed(Key::Enter) {
+        if input.key_pressed(Key::Enter) && !alt {
             return Some(ShortcutAction::ToggleFullscreen);
         }
         if input.key_pressed(Key::Escape) {
@@ -58,11 +85,39 @@ pub fn poll_shortcut(ctx: &egui::Context) -> Option<ShortcutAction> {
         if input.key_pressed(Key::F6) || input.key_pressed(Key::L) {
             return Some(ShortcutAction::TogglePlaylist);
         }
-        if input.key_pressed(Key::F4) && !input.modifiers.alt {
+        if input.key_pressed(Key::F4) && !alt {
             return Some(ShortcutAction::Stop);
         }
-        if input.key_pressed(Key::M) {
+        if input.key_pressed(Key::M) && !ctrl {
             return Some(ShortcutAction::ToggleMute);
+        }
+
+        // Subtitle controls
+        if input.key_pressed(Key::V) && !ctrl {
+            return Some(ShortcutAction::ToggleSubVisibility);
+        }
+        if input.key_pressed(Key::S) && !ctrl && !alt {
+            return Some(ShortcutAction::CycleSubTrack);
+        }
+        if input.key_pressed(Key::Comma) {
+            return Some(ShortcutAction::SubDelayDelta(-0.1));
+        }
+        if input.key_pressed(Key::Period) {
+            return Some(ShortcutAction::SubDelayDelta(0.1));
+        }
+        if input.key_pressed(Key::Slash) {
+            return Some(ShortcutAction::ResetSubDelay);
+        }
+
+        // A-B Loop
+        if input.key_pressed(Key::OpenBracket) {
+            return Some(ShortcutAction::SetLoopA);
+        }
+        if input.key_pressed(Key::CloseBracket) {
+            return Some(ShortcutAction::SetLoopB);
+        }
+        if input.key_pressed(Key::Backslash) {
+            return Some(ShortcutAction::ClearLoop);
         }
 
         // Seeking (PotPlayer: Left/Right 5s, Shift 30s, Ctrl 60s)

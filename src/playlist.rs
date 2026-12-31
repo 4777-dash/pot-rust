@@ -10,6 +10,22 @@ pub const MEDIA_EXTENSIONS: &[&str] = &[
     "mp3", "flac", "wav", "aac", "m4a", "ogg", "opus", "wma", "ape", "alac", "ac3", "dts", "mka",
 ];
 
+pub const SUBTITLE_EXTENSIONS: &[&str] = &[
+    "srt", "ass", "ssa", "sub", "vtt", "sup", "idx", "smi", "lrc", "txt",
+];
+
+impl Playlist {
+    pub fn is_subtitle_file(path: &Path) -> bool {
+        path.extension()
+            .and_then(|e| e.to_str())
+            .map(|e| {
+                let lower = e.to_ascii_lowercase();
+                SUBTITLE_EXTENSIONS.contains(&lower.as_str())
+            })
+            .unwrap_or(false)
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct PlaylistItem {
     pub path: PathBuf,

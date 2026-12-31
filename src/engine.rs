@@ -1,4 +1,4 @@
-use crate::config::HwdecMode;
+use crate::config::{AspectRatio, HdrMode, HwdecMode, RenderBackend};
 use crate::mpv_ffi::{
     win32_gl_get_proc_address, MpvApi, MpvEventEndFile, MpvHandle, MpvOpenGlFbo,
     MpvOpenGlInitParams, MpvRenderContext, MpvRenderParam, MPV_END_FILE_REASON_EOF,
@@ -9,9 +9,10 @@ use crate::mpv_ffi::{
     MPV_RENDER_PARAM_INVALID, MPV_RENDER_PARAM_OPENGL_FBO, MPV_RENDER_PARAM_OPENGL_INIT_PARAMS,
     MPV_RENDER_UPDATE_FRAME,
 };
+use crate::win32_host::Win32VideoHost;
 use eframe::glow::{self, HasContext};
 use std::ffi::{c_int, c_void};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::ptr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -49,6 +50,39 @@ unsafe extern "C" fn on_mpv_render_update(cb_ctx: *mut c_void) {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TrackInfo {
+    pub id: i64,
+    pub title: String,
+    pub lang: String,
+    pub codec: String,
+    pub selected: bool,
+    pub external: bool,
+}
+
+impl TrackInfo {
+    pub fn display_label(&self) -> String {
+        let mut parts = Vec::new();
+        if !self.title.is_empty() {
+            parts.push(self.title.clone());
+        }
+        if !self.lang.is_empty() && !self.title.to_ascii_lowercase().contains(&self.lang.to_ascii_lowercase()) {
+            parts.push(self.lang.to_ascii_uppercase());
+        }
+        if !self.codec.is_empty() {
+            parts.push(self.codec.to_ascii_uppercase());
+        }
+        if self.external {
+            parts.push("外挂".to_string());
+        }
+        if parts.is_empty() {
+            format!("轨道 #{}", self.id)
+        } else {
+            format!("#{} {}", self.id, parts.join(" · "))
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct PlaybackSnapshot {
     pub has_media: bool,
@@ -67,6 +101,28 @@ pub struct PlaybackSnapshot {
     pub media_title: String,
     pub eof_triggered: bool,
     pub last_error: Option<String>,
+    pub backend: RenderBackend,
+    // Tracks & subtitle
+    pub audio_tracks: Vec<TrackInfo>,
+    pub sub_tracks: Vec<TrackInfo>,
+    pub sub_visible: bool,
+    pub sub_delay: f64,
+    // A-B loop
+    pub ab_loop_a: Option<f64>,
+    pub ab_loop_b: Option<f64>,
+    // Video transforms
+    pub aspect_ratio: AspectRatio,
+    pub rotation: i64,
+    pub hflip: bool,
+    pub vflip: bool,
+    // HDR & colorspace
+    pub hdr_mode: HdrMode,
+    pub video_primaries: String,
+    pub video_gamma: String,
+    pub video_max_luma: f64,
+    pub current_vo: String,
+    // Resume feedback
+    pub resumed_from: Option<f64>,
 }
 
 impl PlaybackSnapshot {
@@ -74,9 +130,34 @@ impl PlaybackSnapshot {
         !self.hwdec_current.is_empty() && self.hwdec_current != "no"
     }
 
+    pub fn is_hdr_content(&self) -> bool {
+        matches!(
+            self.video_gamma.as_str(),
+            "pq" | "hlg" | "st2084" | "arib-std-b67"
+        ) || self.video_primaries == "bt.2020"
+            || self.video_max_luma > 250.0
+    }
+
+    pub fn hdr_badge(&self) -> Option<String> {
+        if !self.has_media || !self.is_hdr_content() {
+            return None;
+        }
+        let tf = match self.video_gamma.as_str() {
+            "pq" | "st2084" => "PQ",
+            "hlg" | "arib-std-b67" => "HLG",
+            other if !other.is_empty() => other,
+            _ => "HDR",
+        };
+        if self.video_max_luma > 250.0 {
+            Some(format!("HDR {tf} {:.0}nit", self.video_max_luma))
+        } else {
+            Some(format!("HDR {tf}"))
+        }
+    }
+
     pub fn hwdec_badge(&self) -> String {
         if !self.has_media {
-            return "就绪".to_string();
+            return format!("{} 就绪", self.backend.badge());
         }
         if self.is_hwdec_active() {
             format!("HW: {}", self.hwdec_current.to_ascii_uppercase())
@@ -84,6 +165,24 @@ impl PlaybackSnapshot {
             "SW (CPU)".to_string()
         }
     }
+
+    pub fn active_audio_id(&self) -> Option<i64> {
+        self.audio_tracks.iter().find(|t| t.selected).map(|t| t.id)
+    }
+
+    pub fn active_sub_id(&self) -> Option<i64> {
+        self.sub_tracks.iter().find(|t| t.selected).map(|t| t.id)
+    }
+}
+
+pub struct EngineInitParams {
+    pub backend: RenderBackend,
+    pub volume: f64,
+    pub muted: bool,
+    pub speed: f64,
+    pub hwdec: HwdecMode,
+    pub hdr_mode: HdrMode,
+    pub parent_hwnd: Option<isize>,
 }
 
 pub struct MpvEngine {
@@ -95,7 +194,12 @@ pub struct MpvEngine {
     fbo: Option<glow::Framebuffer>,
     tex: Option<glow::Texture>,
     fbo_size: (i32, i32),
+    pub host: Option<Win32VideoHost>,
+    pub backend: RenderBackend,
     pub snapshot: PlaybackSnapshot,
+    pending_resume_seek: Option<f64>,
+    tracks_dirty: bool,
+    last_track_poll: std::time::Instant,
 }
 
 unsafe impl Send for MpvEngine {}
@@ -104,21 +208,31 @@ impl MpvEngine {
     pub fn new(
         gl: &glow::Context,
         egui_ctx: eframe::egui::Context,
-        initial_volume: f64,
-        initial_muted: bool,
-        initial_speed: f64,
-        initial_hwdec: HwdecMode,
+        init: EngineInitParams,
     ) -> Result<Self, String> {
         let api = Arc::new(MpvApi::load()?);
+
+        // If D3D11 gpu-next was requested, try creating the native child HWND first
+        let mut effective_backend = init.backend;
+        let mut host = None;
+        if effective_backend == RenderBackend::D3d11GpuNext {
+            if let Some(parent_hwnd) = init.parent_hwnd {
+                match Win32VideoHost::new(parent_hwnd, egui_ctx.clone()) {
+                    Ok(h) => host = Some(h),
+                    Err(_) => effective_backend = RenderBackend::OpenGlOverlay,
+                }
+            } else {
+                effective_backend = RenderBackend::OpenGlOverlay;
+            }
+        }
 
         let handle = unsafe { (api.create)() };
         if handle.is_null() {
             return Err("mpv_create() 返回空指针".to_string());
         }
 
-        // Core options: keep mpv purely as headless decode/render engine
-        let _ = api.set_option_str(handle, "vo", "libmpv");
-        let _ = api.set_option_str(handle, "hwdec", initial_hwdec.mpv_value());
+        // Common options
+        let _ = api.set_option_str(handle, "hwdec", init.hwdec.mpv_value_for(effective_backend));
         let _ = api.set_option_str(handle, "hwdec-codecs", "all");
         let _ = api.set_option_str(handle, "keep-open", "yes");
         let _ = api.set_option_str(handle, "idle", "yes");
@@ -129,7 +243,28 @@ impl MpvEngine {
         let _ = api.set_option_str(handle, "audio-client-name", "PotRust");
         let _ = api.set_option_str(handle, "sub-auto", "fuzzy");
         let _ = api.set_option_str(handle, "sub-font", "Microsoft YaHei");
+        let _ = api.set_option_str(handle, "screenshot-format", "png");
         let _ = api.set_option_str(handle, "ytdl", "no");
+        // HDR / colorspace options
+        let _ = api.set_option_str(
+            handle,
+            "target-colorspace-hint",
+            init.hdr_mode.colorspace_hint(),
+        );
+        let _ = api.set_option_str(handle, "tone-mapping", init.hdr_mode.tone_mapping());
+
+        if let Some(ref h) = host {
+            // Native D3D11 zero-copy gpu-next path
+            let _ = api.set_option_str(handle, "vo", "gpu-next,gpu");
+            let _ = api.set_option_str(handle, "gpu-api", "d3d11");
+            let _ = api.set_option_str(handle, "gpu-context", "d3d11");
+            let _ = api.set_option_str(handle, "d3d11-flip", "yes");
+            let _ = api.set_option_str(handle, "d3d11-sync-interval", "1");
+            let _ = api.set_option_str(handle, "target-peak", "auto");
+            let _ = api.set_option_str(handle, "wid", &h.wid().to_string());
+        } else {
+            let _ = api.set_option_str(handle, "vo", "libmpv");
+        }
 
         let rc = unsafe { (api.initialize)(handle) };
         if rc < 0 {
@@ -137,58 +272,59 @@ impl MpvEngine {
             return Err(format!("mpv_initialize 失败: {}", api.format_err(rc)));
         }
 
-        let _ = api.set_prop_f64(handle, "volume", initial_volume.clamp(0.0, 150.0));
-        let _ = api.set_prop_flag(handle, "mute", initial_muted);
-        let _ = api.set_prop_f64(handle, "speed", initial_speed.clamp(0.25, 4.0));
-
-        // Create OpenGL render context
-        let mut init_params = MpvOpenGlInitParams {
-            get_proc_address: Some(win32_gl_get_proc_address),
-            get_proc_address_ctx: ptr::null_mut(),
-        };
-        let mut adv: c_int = 0;
-        let mut params = [
-            MpvRenderParam {
-                param_type: MPV_RENDER_PARAM_API_TYPE,
-                data: MPV_RENDER_API_TYPE_OPENGL.as_ptr() as *mut c_void,
-            },
-            MpvRenderParam {
-                param_type: MPV_RENDER_PARAM_OPENGL_INIT_PARAMS,
-                data: (&mut init_params as *mut MpvOpenGlInitParams).cast(),
-            },
-            MpvRenderParam {
-                param_type: MPV_RENDER_PARAM_ADVANCED_CONTROL,
-                data: (&mut adv as *mut c_int).cast(),
-            },
-            MpvRenderParam {
-                param_type: MPV_RENDER_PARAM_INVALID,
-                data: ptr::null_mut(),
-            },
-        ];
-
-        let mut render_ctx: *mut MpvRenderContext = ptr::null_mut();
-        let rrc = unsafe { (api.render_context_create)(&mut render_ctx, handle, params.as_mut_ptr()) };
-        if rrc < 0 || render_ctx.is_null() {
-            unsafe { (api.terminate_destroy)(handle) };
-            return Err(format!(
-                "mpv_render_context_create (OpenGL) 失败: {}",
-                api.format_err(rrc)
-            ));
-        }
+        let _ = api.set_prop_f64(handle, "volume", init.volume.clamp(0.0, 150.0));
+        let _ = api.set_prop_flag(handle, "mute", init.muted);
+        let _ = api.set_prop_f64(handle, "speed", init.speed.clamp(0.25, 4.0));
 
         let signal = UpdateSignal::new();
         signal.set_egui_ctx(egui_ctx);
-        let signal_raw = Arc::into_raw(Arc::clone(&signal));
-        unsafe {
-            (api.render_context_set_update_callback)(
-                render_ctx,
-                Some(on_mpv_render_update),
-                signal_raw as *mut c_void,
-            );
-        }
+        let mut render_ctx: *mut MpvRenderContext = ptr::null_mut();
+        let mut signal_raw: *const UpdateSignal = ptr::null();
 
-        // Verify GL context is usable (touch nothing destructive)
-        let _ = unsafe { gl.get_error() };
+        if effective_backend == RenderBackend::OpenGlOverlay {
+            let mut init_params = MpvOpenGlInitParams {
+                get_proc_address: Some(win32_gl_get_proc_address),
+                get_proc_address_ctx: ptr::null_mut(),
+            };
+            let mut adv: c_int = 0;
+            let mut params = [
+                MpvRenderParam {
+                    param_type: MPV_RENDER_PARAM_API_TYPE,
+                    data: MPV_RENDER_API_TYPE_OPENGL.as_ptr() as *mut c_void,
+                },
+                MpvRenderParam {
+                    param_type: MPV_RENDER_PARAM_OPENGL_INIT_PARAMS,
+                    data: (&mut init_params as *mut MpvOpenGlInitParams).cast(),
+                },
+                MpvRenderParam {
+                    param_type: MPV_RENDER_PARAM_ADVANCED_CONTROL,
+                    data: (&mut adv as *mut c_int).cast(),
+                },
+                MpvRenderParam {
+                    param_type: MPV_RENDER_PARAM_INVALID,
+                    data: ptr::null_mut(),
+                },
+            ];
+            let rrc = unsafe {
+                (api.render_context_create)(&mut render_ctx, handle, params.as_mut_ptr())
+            };
+            if rrc < 0 || render_ctx.is_null() {
+                unsafe { (api.terminate_destroy)(handle) };
+                return Err(format!(
+                    "mpv_render_context_create (OpenGL) 失败: {}",
+                    api.format_err(rrc)
+                ));
+            }
+            signal_raw = Arc::into_raw(Arc::clone(&signal));
+            unsafe {
+                (api.render_context_set_update_callback)(
+                    render_ctx,
+                    Some(on_mpv_render_update),
+                    signal_raw as *mut c_void,
+                );
+            }
+            let _ = unsafe { gl.get_error() };
+        }
 
         Ok(Self {
             api,
@@ -199,29 +335,45 @@ impl MpvEngine {
             fbo: None,
             tex: None,
             fbo_size: (0, 0),
+            host,
+            backend: effective_backend,
             snapshot: PlaybackSnapshot {
-                volume: initial_volume,
-                muted: initial_muted,
-                speed: initial_speed,
+                volume: init.volume,
+                muted: init.muted,
+                speed: init.speed,
+                backend: effective_backend,
+                sub_visible: true,
+                hdr_mode: init.hdr_mode,
                 ..Default::default()
             },
+            pending_resume_seek: None,
+            tracks_dirty: true,
+            last_track_poll: std::time::Instant::now(),
         })
     }
 
-    pub fn load_file(&mut self, path: &Path) -> Result<(), String> {
+    pub fn load_file_with_resume(&mut self, path: &Path, resume_pos: Option<f64>) -> Result<(), String> {
         let p = path.to_string_lossy().into_owned();
         self.snapshot.last_error = None;
         self.snapshot.eof_triggered = false;
+        self.snapshot.resumed_from = None;
+        self.snapshot.ab_loop_a = None;
+        self.snapshot.ab_loop_b = None;
+        self.pending_resume_seek = resume_pos.filter(|&t| t >= 1.0);
+        let _ = self.api.set_prop_str(self.handle, "ab-loop-a", "no");
+        let _ = self.api.set_prop_str(self.handle, "ab-loop-b", "no");
         self.api.command_args(self.handle, &["loadfile", &p, "replace"])?;
         let _ = self.api.set_prop_flag(self.handle, "pause", false);
         self.snapshot.has_media = true;
         self.snapshot.paused = false;
+        self.tracks_dirty = true;
         self.signal.needs_frame.store(true, Ordering::Release);
         Ok(())
     }
 
     pub fn stop(&mut self) {
         let _ = self.api.command_args(self.handle, &["stop"]);
+        self.pending_resume_seek = None;
         self.snapshot.has_media = false;
         self.snapshot.paused = false;
         self.snapshot.time_pos = 0.0;
@@ -233,6 +385,14 @@ impl MpvEngine {
         self.snapshot.hwdec_current.clear();
         self.snapshot.fps = 0.0;
         self.snapshot.media_title.clear();
+        self.snapshot.audio_tracks.clear();
+        self.snapshot.sub_tracks.clear();
+        self.snapshot.ab_loop_a = None;
+        self.snapshot.ab_loop_b = None;
+        self.snapshot.video_primaries.clear();
+        self.snapshot.video_gamma.clear();
+        self.snapshot.video_max_luma = 0.0;
+        self.snapshot.resumed_from = None;
         self.signal.needs_frame.store(true, Ordering::Release);
     }
 
@@ -298,19 +458,269 @@ impl MpvEngine {
     }
 
     pub fn set_hwdec(&mut self, mode: HwdecMode) {
-        let _ = self.api.set_prop_str(self.handle, "hwdec", mode.mpv_value());
-        // Force decoder re-evaluation when playing
-        if self.snapshot.has_media {
-            let cur_pos = self.snapshot.time_pos;
-            if cur_pos > 0.05 {
-                let s = format!("{cur_pos:.2}");
-                let _ = self.api.command_args(self.handle, &["seek", &s, "absolute", "exact"]);
+        let val = mode.mpv_value_for(self.backend);
+        let _ = self.api.set_prop_str(self.handle, "hwdec", val);
+        if self.snapshot.has_media && self.snapshot.time_pos > 0.05 {
+            let s = format!("{:.2}", self.snapshot.time_pos);
+            let _ = self.api.command_args(self.handle, &["seek", &s, "absolute", "exact"]);
+        }
+    }
+
+    pub fn set_hdr_mode(&mut self, mode: HdrMode) {
+        self.snapshot.hdr_mode = mode;
+        let _ = self
+            .api
+            .set_prop_str(self.handle, "target-colorspace-hint", mode.colorspace_hint());
+        let _ = self
+            .api
+            .set_prop_str(self.handle, "tone-mapping", mode.tone_mapping());
+        self.signal.needs_frame.store(true, Ordering::Release);
+    }
+
+    // ---- Audio & Subtitle Tracks ----
+
+    pub fn set_audio_track(&mut self, id: Option<i64>) {
+        let val = id.map(|i| i.to_string()).unwrap_or_else(|| "no".to_string());
+        let _ = self.api.set_prop_str(self.handle, "aid", &val);
+        self.tracks_dirty = true;
+    }
+
+    pub fn cycle_audio_track(&mut self) -> Option<String> {
+        if self.snapshot.audio_tracks.is_empty() {
+            return None;
+        }
+        let _ = self.api.command_args(self.handle, &["cycle", "audio"]);
+        self.poll_tracks();
+        self.snapshot
+            .audio_tracks
+            .iter()
+            .find(|t| t.selected)
+            .map(|t| t.display_label())
+    }
+
+    pub fn set_sub_track(&mut self, id: Option<i64>) {
+        let val = id.map(|i| i.to_string()).unwrap_or_else(|| "no".to_string());
+        let _ = self.api.set_prop_str(self.handle, "sid", &val);
+        if id.is_some() {
+            let _ = self.api.set_prop_flag(self.handle, "sub-visibility", true);
+            self.snapshot.sub_visible = true;
+        }
+        self.tracks_dirty = true;
+    }
+
+    pub fn cycle_sub_track(&mut self) -> String {
+        let _ = self.api.command_args(self.handle, &["cycle", "sub"]);
+        self.poll_tracks();
+        match self.snapshot.sub_tracks.iter().find(|t| t.selected) {
+            Some(t) => format!("字幕: {}", t.display_label()),
+            None => "字幕: 已关闭".to_string(),
+        }
+    }
+
+    pub fn toggle_sub_visibility(&mut self) -> bool {
+        let target = !self.snapshot.sub_visible;
+        let _ = self.api.set_prop_flag(self.handle, "sub-visibility", target);
+        self.snapshot.sub_visible = target;
+        target
+    }
+
+    pub fn adjust_sub_delay(&mut self, delta: f64) -> f64 {
+        let target = ((self.snapshot.sub_delay + delta) * 100.0).round() / 100.0;
+        let _ = self.api.set_prop_f64(self.handle, "sub-delay", target);
+        self.snapshot.sub_delay = target;
+        target
+    }
+
+    pub fn reset_sub_delay(&mut self) {
+        let _ = self.api.set_prop_f64(self.handle, "sub-delay", 0.0);
+        self.snapshot.sub_delay = 0.0;
+    }
+
+    pub fn add_subtitle_file(&mut self, path: &Path) -> Result<(), String> {
+        let p = path.to_string_lossy().into_owned();
+        self.api.command_args(self.handle, &["sub-add", &p, "select"])?;
+        let _ = self.api.set_prop_flag(self.handle, "sub-visibility", true);
+        self.snapshot.sub_visible = true;
+        self.tracks_dirty = true;
+        Ok(())
+    }
+
+    // ---- A-B Loop ----
+
+    pub fn set_ab_loop_a(&mut self) -> Option<f64> {
+        if !self.snapshot.has_media {
+            return None;
+        }
+        let pos = self.snapshot.time_pos;
+        let _ = self.api.set_prop_f64(self.handle, "ab-loop-a", pos);
+        self.snapshot.ab_loop_a = Some(pos);
+        if let Some(b) = self.snapshot.ab_loop_b {
+            if b <= pos {
+                let _ = self.api.set_prop_str(self.handle, "ab-loop-b", "no");
+                self.snapshot.ab_loop_b = None;
             }
         }
+        Some(pos)
+    }
+
+    pub fn set_ab_loop_b(&mut self) -> Option<f64> {
+        if !self.snapshot.has_media {
+            return None;
+        }
+        let pos = self.snapshot.time_pos;
+        if let Some(a) = self.snapshot.ab_loop_a {
+            if pos <= a {
+                return None;
+            }
+        }
+        let _ = self.api.set_prop_f64(self.handle, "ab-loop-b", pos);
+        self.snapshot.ab_loop_b = Some(pos);
+        Some(pos)
+    }
+
+    pub fn clear_ab_loop(&mut self) {
+        let _ = self.api.set_prop_str(self.handle, "ab-loop-a", "no");
+        let _ = self.api.set_prop_str(self.handle, "ab-loop-b", "no");
+        self.snapshot.ab_loop_a = None;
+        self.snapshot.ab_loop_b = None;
+    }
+
+    pub fn restore_ab_loop(&mut self, a: Option<f64>, b: Option<f64>) {
+        if let Some(a_val) = a {
+            let _ = self.api.set_prop_f64(self.handle, "ab-loop-a", a_val);
+            self.snapshot.ab_loop_a = Some(a_val);
+        }
+        if let Some(b_val) = b {
+            let _ = self.api.set_prop_f64(self.handle, "ab-loop-b", b_val);
+            self.snapshot.ab_loop_b = Some(b_val);
+        }
+    }
+
+    // ---- Screenshot ----
+
+    pub fn take_screenshot(&mut self, output_path: &Path, include_subs: bool) -> Result<PathBuf, String> {
+        if !self.snapshot.has_media {
+            return Err("当前没有正在播放的媒体".to_string());
+        }
+        if let Some(parent) = output_path.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| format!("创建截图目录失败: {e}"))?;
+        }
+        let p = output_path.to_string_lossy().into_owned();
+        let mode = if include_subs { "subtitles" } else { "video" };
+        self.api
+            .command_args(self.handle, &["screenshot-to-file", &p, mode])?;
+        Ok(output_path.to_path_buf())
+    }
+
+    // ---- Video Transform ----
+
+    pub fn set_aspect_ratio(&mut self, ratio: AspectRatio) {
+        let _ = self
+            .api
+            .set_prop_str(self.handle, "video-aspect-override", ratio.mpv_value());
+        self.snapshot.aspect_ratio = ratio;
+        self.signal.needs_frame.store(true, Ordering::Release);
+    }
+
+    pub fn set_rotation(&mut self, degrees: i64) {
+        let norm = ((degrees % 360) + 360) % 360;
+        let _ = self
+            .api
+            .set_prop_str(self.handle, "video-rotate", &norm.to_string());
+        self.snapshot.rotation = norm;
+        self.signal.needs_frame.store(true, Ordering::Release);
+    }
+
+    pub fn toggle_hflip(&mut self) -> bool {
+        self.snapshot.hflip = !self.snapshot.hflip;
+        self.apply_flip_filters();
+        self.snapshot.hflip
+    }
+
+    pub fn toggle_vflip(&mut self) -> bool {
+        self.snapshot.vflip = !self.snapshot.vflip;
+        self.apply_flip_filters();
+        self.snapshot.vflip
+    }
+
+    fn apply_flip_filters(&mut self) {
+        let mut filters = Vec::new();
+        if self.snapshot.hflip {
+            filters.push("hflip");
+        }
+        if self.snapshot.vflip {
+            filters.push("vflip");
+        }
+        let _ = self
+            .api
+            .set_prop_str(self.handle, "vf", &filters.join(","));
+        self.signal.needs_frame.store(true, Ordering::Release);
+    }
+
+    // ---- Events & Telemetry ----
+
+    pub fn poll_tracks(&mut self) {
+        let count = self.api.get_prop_i64(self.handle, "track-list/count").unwrap_or(0);
+        let mut audio = Vec::new();
+        let mut subs = Vec::new();
+
+        for i in 0..count {
+            let prefix = format!("track-list/{i}");
+            let Some(ty) = self.api.get_prop_str(self.handle, &format!("{prefix}/type")) else {
+                continue;
+            };
+            if ty != "audio" && ty != "sub" {
+                continue;
+            }
+            let id = self
+                .api
+                .get_prop_i64(self.handle, &format!("{prefix}/id"))
+                .unwrap_or(0);
+            let title = self
+                .api
+                .get_prop_str(self.handle, &format!("{prefix}/title"))
+                .unwrap_or_default();
+            let lang = self
+                .api
+                .get_prop_str(self.handle, &format!("{prefix}/lang"))
+                .unwrap_or_default();
+            let codec = self
+                .api
+                .get_prop_str(self.handle, &format!("{prefix}/codec"))
+                .unwrap_or_default();
+            let selected = self
+                .api
+                .get_prop_flag(self.handle, &format!("{prefix}/selected"))
+                .unwrap_or(false);
+            let external = self
+                .api
+                .get_prop_flag(self.handle, &format!("{prefix}/external"))
+                .unwrap_or(false);
+
+            let info = TrackInfo {
+                id,
+                title,
+                lang,
+                codec,
+                selected,
+                external,
+            };
+            if ty == "audio" {
+                audio.push(info);
+            } else {
+                subs.push(info);
+            }
+        }
+
+        self.snapshot.audio_tracks = audio;
+        self.snapshot.sub_tracks = subs;
+        self.tracks_dirty = false;
+        self.last_track_poll = std::time::Instant::now();
     }
 
     pub fn poll_events_and_telemetry(&mut self) {
         self.snapshot.eof_triggered = false;
+        self.snapshot.resumed_from = None;
 
         loop {
             let ev = unsafe { (self.api.wait_event)(self.handle, 0.0) };
@@ -323,9 +733,22 @@ impl MpvEngine {
                 MPV_EVENT_FILE_LOADED => {
                     self.snapshot.has_media = true;
                     self.snapshot.last_error = None;
+                    self.tracks_dirty = true;
+                    if let Some(pos) = self.pending_resume_seek.take() {
+                        let dur = self.api.get_prop_f64(self.handle, "duration").unwrap_or(0.0);
+                        if dur <= 0.0 || pos < dur - 3.0 {
+                            let s = format!("{pos:.2}");
+                            let _ = self
+                                .api
+                                .command_args(self.handle, &["seek", &s, "absolute", "exact"]);
+                            self.snapshot.time_pos = pos;
+                            self.snapshot.resumed_from = Some(pos);
+                        }
+                    }
                 }
                 MPV_EVENT_VIDEO_RECONFIG | MPV_EVENT_PLAYBACK_RESTART => {
                     self.signal.needs_frame.store(true, Ordering::Release);
+                    self.tracks_dirty = true;
                 }
                 MPV_EVENT_END_FILE => {
                     let data = unsafe { (*ev).data };
@@ -346,7 +769,6 @@ impl MpvEngine {
             }
         }
 
-        // Pull lightweight playback properties
         if let Some(paused) = self.api.get_prop_flag(self.handle, "pause") {
             self.snapshot.paused = paused;
         }
@@ -359,6 +781,12 @@ impl MpvEngine {
         if let Some(speed) = self.api.get_prop_f64(self.handle, "speed") {
             self.snapshot.speed = speed;
         }
+        if let Some(sv) = self.api.get_prop_flag(self.handle, "sub-visibility") {
+            self.snapshot.sub_visible = sv;
+        }
+        if let Some(sd) = self.api.get_prop_f64(self.handle, "sub-delay") {
+            self.snapshot.sub_delay = sd;
+        }
 
         if let Some(idle) = self.api.get_prop_flag(self.handle, "idle-active") {
             if idle {
@@ -367,7 +795,6 @@ impl MpvEngine {
             }
         }
 
-        // Detect EOF in keep-open mode (mpv pauses on last frame and sets eof-reached=yes)
         if let Some(eof) = self.api.get_prop_flag(self.handle, "eof-reached") {
             if eof && !self.snapshot.eof_triggered {
                 self.snapshot.eof_triggered = true;
@@ -395,6 +822,9 @@ impl MpvEngine {
         if let Some(hw) = self.api.get_prop_str(self.handle, "hwdec-current") {
             self.snapshot.hwdec_current = hw;
         }
+        if let Some(vo) = self.api.get_prop_str(self.handle, "current-vo") {
+            self.snapshot.current_vo = vo;
+        }
         if let Some(fps) = self.api.get_prop_f64(self.handle, "estimated-vf-fps") {
             self.snapshot.fps = fps;
         } else if let Some(fps) = self.api.get_prop_f64(self.handle, "container-fps") {
@@ -402,6 +832,19 @@ impl MpvEngine {
         }
         if let Some(title) = self.api.get_prop_str(self.handle, "media-title") {
             self.snapshot.media_title = title;
+        }
+        if let Some(prim) = self.api.get_prop_str(self.handle, "video-params/primaries") {
+            self.snapshot.video_primaries = prim;
+        }
+        if let Some(gamma) = self.api.get_prop_str(self.handle, "video-params/gamma") {
+            self.snapshot.video_gamma = gamma;
+        }
+        if let Some(luma) = self.api.get_prop_f64(self.handle, "video-params/max-luma") {
+            self.snapshot.video_max_luma = luma;
+        }
+
+        if self.tracks_dirty || self.last_track_poll.elapsed() > std::time::Duration::from_secs(2) {
+            self.poll_tracks();
         }
     }
 
@@ -466,8 +909,6 @@ impl MpvEngine {
         }
     }
 
-    /// Renders into our dedicated offscreen FBO (only when mpv has a new frame or size changed),
-    /// then blits it into the exact target rectangle `(dst_x, dst_y_bottom, dst_w, dst_h)` of FBO 0.
     pub fn render_into_viewport(
         &mut self,
         gl: &glow::Context,
@@ -476,6 +917,9 @@ impl MpvEngine {
         dst_w: i32,
         dst_h: i32,
     ) {
+        if self.backend != RenderBackend::OpenGlOverlay || self.render_ctx.is_null() {
+            return;
+        }
         if dst_w <= 0 || dst_h <= 0 {
             return;
         }
@@ -491,7 +935,6 @@ impl MpvEngine {
         let should_render = size_changed || signalled || (update_flags & MPV_RENDER_UPDATE_FRAME != 0);
 
         unsafe {
-            // Save minimal GL state that mpv / blit touch
             let prev_prog = gl.get_parameter_program(glow::CURRENT_PROGRAM);
             let prev_vao = gl.get_parameter_vertex_array(glow::VERTEX_ARRAY_BINDING);
             let prev_draw_fbo = gl.get_parameter_framebuffer(glow::DRAW_FRAMEBUFFER_BINDING);
@@ -538,7 +981,6 @@ impl MpvEngine {
                 (self.api.render_context_report_swap)(self.render_ctx);
             }
 
-            // Blit offscreen video FBO to the target rectangle on the active framebuffer
             gl.bind_framebuffer(glow::READ_FRAMEBUFFER, Some(fbo));
             gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, prev_draw_fbo);
             gl.disable(glow::SCISSOR_TEST);
@@ -556,7 +998,6 @@ impl MpvEngine {
                 glow::LINEAR,
             );
 
-            // Restore GL state cleanly for egui_glow
             gl.bind_framebuffer(glow::READ_FRAMEBUFFER, prev_read_fbo);
             gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, prev_draw_fbo);
             gl.use_program(prev_prog);
@@ -607,6 +1048,9 @@ impl MpvEngine {
                 (self.api.terminate_destroy)(self.handle);
             }
             self.handle = ptr::null_mut();
+        }
+        if let Some(mut host) = self.host.take() {
+            host.destroy();
         }
         if !self.signal_raw.is_null() {
             unsafe {
