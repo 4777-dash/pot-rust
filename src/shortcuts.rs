@@ -79,6 +79,9 @@ pub fn poll_shortcut(ctx: &egui::Context) -> Option<ShortcutAction> {
         if input.key_pressed(Key::Enter) && !alt {
             return Some(ShortcutAction::ToggleFullscreen);
         }
+        if input.key_pressed(Key::F11) {
+            return Some(ShortcutAction::ToggleFullscreen);
+        }
         if input.key_pressed(Key::Escape) {
             return Some(ShortcutAction::ExitFullscreen);
         }

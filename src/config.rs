@@ -228,10 +228,43 @@ pub struct ResumeEntry {
     pub updated_at: u64,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum BackdropMode {
+    #[default]
+    Mica,
+    MicaAlt,
+    SolidDark,
+}
+
+impl BackdropMode {
+    pub const ALL: [BackdropMode; 3] = [
+        BackdropMode::Mica,
+        BackdropMode::MicaAlt,
+        BackdropMode::SolidDark,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            BackdropMode::Mica => "Mica (云母透明)",
+            BackdropMode::MicaAlt => "Mica Alt (深邃云母)",
+            BackdropMode::SolidDark => "纯黑暗色",
+        }
+    }
+
+    pub fn dwm_backdrop_type(self) -> i32 {
+        match self {
+            BackdropMode::SolidDark => 1, // DWMSBT_NONE
+            BackdropMode::Mica => 2,      // DWMSBT_MAINWINDOW
+            BackdropMode::MicaAlt => 4,   // DWMSBT_TABBEDWINDOW
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppConfig {
     pub backend: RenderBackend,
+    pub backdrop: BackdropMode,
     pub volume: f64,
     pub muted: bool,
     pub speed: f64,
@@ -251,6 +284,7 @@ impl Default for AppConfig {
     fn default() -> Self {
         Self {
             backend: RenderBackend::D3d11GpuNext,
+            backdrop: BackdropMode::Mica,
             volume: 80.0,
             muted: false,
             speed: 1.0,

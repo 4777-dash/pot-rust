@@ -24,6 +24,7 @@ fn main() -> eframe::Result<()> {
             .with_title("PotRust 播放器")
             .with_inner_size([1240.0, 720.0])
             .with_min_inner_size([680.0, 420.0])
+            .with_transparent(true)
             .with_drag_and_drop(true),
         ..Default::default()
     };

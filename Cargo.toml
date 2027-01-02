@@ -1,8 +1,8 @@
 [package]
 name = "pot-rust"
-version = "0.2.0"
+version = "0.2.1"
 edition = "2021"
-description = "Lightweight PotPlayer-inspired media player in Rust powered by eframe and libmpv with D3D11 gpu-next zero-copy & HDR"
+description = "Lightweight PotPlayer-inspired media player in Rust powered by eframe and libmpv with D3D11 gpu-next zero-copy, HDR, and Windows 11 Mica"
 
 [[bin]]
 name = "pot-rust"
@@ -18,9 +18,11 @@ serde_json = "1"
 directories = "5"
 windows-sys = { version = "0.59", features = [
     "Win32_Foundation",
+    "Win32_Graphics_Dwm",
     "Win32_Graphics_Gdi",
     "Win32_Graphics_OpenGL",
     "Win32_System_LibraryLoader",
+    "Win32_UI_Controls",
     "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
 ] }

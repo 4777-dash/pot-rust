@@ -1,22 +1,126 @@
-use std::ffi::OsString;
+use crate::config::BackdropMode;
+use std::ffi::{c_void, OsString};
 use std::os::windows::ffi::OsStringExt;
 use std::path::PathBuf;
 use std::ptr;
+use std::sync::atomic::{AtomicI32, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::Once;
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+use windows_sys::Win32::Graphics::Dwm::{
+    DwmExtendFrameIntoClientArea, DwmSetWindowAttribute, DWMWA_SYSTEMBACKDROP_TYPE,
+    DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE,
+};
 use windows_sys::Win32::Graphics::Gdi::{
-    BeginPaint, EndPaint, FillRect, GetStockObject, BLACK_BRUSH, HBRUSH, PAINTSTRUCT,
+    BeginPaint, EndPaint, FillRect, GetMonitorInfoW, GetStockObject, MonitorFromWindow,
+    BLACK_BRUSH, HBRUSH, MONITORINFO, MONITOR_DEFAULTTONEAREST, PAINTSTRUCT,
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows_sys::Win32::UI::Controls::MARGINS;
 use windows_sys::Win32::UI::Shell::{DragAcceptFiles, DragFinish, DragQueryFileW, HDROP};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, GetWindowLongPtrW, RegisterClassW,
-    SetWindowLongPtrW, SetWindowPos, ShowWindow, CS_DBLCLKS, GWLP_USERDATA, HTCLIENT, SWP_NOACTIVATE,
-    SWP_NOZORDER, SW_HIDE, SW_SHOW, WM_DROPFILES, WM_ERASEBKGND, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
-    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCHITTEST, WM_PAINT, WM_RBUTTONUP, WNDCLASSW, WS_CHILD,
-    WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_VISIBLE,
+    SetWindowLongPtrW, SetWindowPos, ShowWindow, CS_DBLCLKS, GWLP_USERDATA, HTCLIENT,
+    SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOZORDER, SW_HIDE, SW_SHOW, WM_DROPFILES,
+    WM_ERASEBKGND, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCHITTEST,
+    WM_PAINT, WM_RBUTTONUP, WNDCLASSW, WS_CHILD, WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_VISIBLE,
 };
+
+const DWMWCP_DONOTROUND: i32 = 1;
+const DWMWCP_ROUND: i32 = 2;
+
+/// Apply Windows 11 DWM dark mode, rounded corners, and Mica / Mica Alt backdrop to the main window.
+pub fn apply_window_backdrop(parent_hwnd: isize, mode: BackdropMode, fullscreen: bool) {
+    let hwnd = parent_hwnd as HWND;
+    if hwnd.is_null() {
+        return;
+    }
+
+    unsafe {
+        let dark: i32 = 1;
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_USE_IMMERSIVE_DARK_MODE as u32,
+            (&dark as *const i32).cast::<c_void>(),
+            std::mem::size_of::<i32>() as u32,
+        );
+
+        let corner: i32 = if fullscreen {
+            DWMWCP_DONOTROUND
+        } else {
+            DWMWCP_ROUND
+        };
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_WINDOW_CORNER_PREFERENCE as u32,
+            (&corner as *const i32).cast::<c_void>(),
+            std::mem::size_of::<i32>() as u32,
+        );
+
+        let backdrop: i32 = if fullscreen {
+            1 // DWMSBT_NONE in fullscreen for pure black borderless video
+        } else {
+            mode.dwm_backdrop_type()
+        };
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_SYSTEMBACKDROP_TYPE as u32,
+            (&backdrop as *const i32).cast::<c_void>(),
+            std::mem::size_of::<i32>() as u32,
+        );
+
+        let margins = if !fullscreen && mode != BackdropMode::SolidDark {
+            MARGINS {
+                cxLeftWidth: -1,
+                cxRightWidth: -1,
+                cyTopHeight: -1,
+                cyBottomHeight: -1,
+            }
+        } else {
+            MARGINS {
+                cxLeftWidth: 0,
+                cxRightWidth: 0,
+                cyTopHeight: 0,
+                cyBottomHeight: 0,
+            }
+        };
+        let _ = DwmExtendFrameIntoClientArea(hwnd, &margins);
+        let _ = SetWindowPos(
+            hwnd,
+            ptr::null_mut(),
+            0,
+            0,
+            0,
+            0,
+            SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED | 0x0001 /* SWP_NOSIZE */ | 0x0002 /* SWP_NOMOVE */,
+        );
+    }
+}
+
+/// Returns the physical pixel bounds `(x, y, width, height)` of the monitor hosting `parent_hwnd`.
+pub fn get_monitor_rect(parent_hwnd: isize) -> Option<(i32, i32, i32, i32)> {
+    let hwnd = parent_hwnd as HWND;
+    if hwnd.is_null() {
+        return None;
+    }
+    unsafe {
+        let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+        if monitor.is_null() {
+            return None;
+        }
+        let mut info = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            rcMonitor: std::mem::zeroed(),
+            rcWork: std::mem::zeroed(),
+            dwFlags: 0,
+        };
+        if GetMonitorInfoW(monitor, &mut info) == 0 {
+            return None;
+        }
+        let r = info.rcMonitor;
+        Some((r.left, r.top, r.right - r.left, r.bottom - r.top))
+    }
+}
 
 #[derive(Debug, Clone)]
 pub enum HostEvent {
@@ -52,6 +156,8 @@ const CLASS_NAME: &[u16] = &[
 struct CallbackState {
     tx: Sender<HostEvent>,
     egui_ctx: eframe::egui::Context,
+    last_mx: AtomicI32,
+    last_my: AtomicI32,
 }
 
 impl CallbackState {
@@ -115,7 +221,12 @@ impl Win32VideoHost {
             }
 
             let (tx, rx) = mpsc::channel();
-            let state = Box::new(CallbackState { tx, egui_ctx });
+            let state = Box::new(CallbackState {
+                tx,
+                egui_ctx,
+                last_mx: AtomicI32::new(i32::MIN),
+                last_my: AtomicI32::new(i32::MIN),
+            });
             let state_ptr = Box::into_raw(state);
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, state_ptr as isize);
             DragAcceptFiles(hwnd, 1);
@@ -242,8 +353,15 @@ unsafe extern "system" fn video_host_wndproc(
             0
         }
         WM_MOUSEMOVE => {
+            // Deduplicate phantom WM_MOUSEMOVE fired by Windows after SetWindowPos/focus changes
+            let mx = (lparam & 0xFFFF) as u16 as i16 as i32;
+            let my = ((lparam >> 16) & 0xFFFF) as u16 as i16 as i32;
             if let Some(s) = state {
-                s.emit(HostEvent::MouseMove);
+                let prev_x = s.last_mx.swap(mx, Ordering::Relaxed);
+                let prev_y = s.last_my.swap(my, Ordering::Relaxed);
+                if prev_x != i32::MIN && ((mx - prev_x).abs() > 2 || (my - prev_y).abs() > 2) {
+                    s.emit(HostEvent::MouseMove);
+                }
             }
             DefWindowProcW(hwnd, msg, wparam, lparam)
         }

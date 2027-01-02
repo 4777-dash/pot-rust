@@ -1,11 +1,11 @@
-use crate::config::{AppConfig, AspectRatio, HdrMode, HwdecMode, RenderBackend};
+use crate::config::{AppConfig, AspectRatio, BackdropMode, HdrMode, HwdecMode, RenderBackend};
 use crate::engine::{EngineInitParams, MpvEngine, PlaybackSnapshot};
 use crate::playlist::{format_time, Playlist, SUBTITLE_EXTENSIONS};
 use crate::shortcuts::{poll_shortcut, ShortcutAction};
-use crate::win32_host::HostEvent;
+use crate::win32_host::{apply_window_backdrop, get_monitor_rect, HostEvent};
 use eframe::egui::{
     self, Align, Align2, Color32, CornerRadius, FontId, Id, Layout, Margin, Order, Pos2, Rect,
-    RichText, Sense, Stroke, Vec2, ViewportCommand, WindowLevel,
+    Response, RichText, Sense, Stroke, Vec2, ViewportCommand, WindowLevel,
 };
 use eframe::{egui_glow, glow};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
@@ -13,16 +13,15 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-// Classic PotPlayer dark obsidian + gold/amber palette
-const BG_VIDEO: Color32 = Color32::from_rgb(10, 11, 14);
-const BG_BAR: Color32 = Color32::from_rgb(22, 23, 29);
-const BG_PANEL: Color32 = Color32::from_rgb(18, 19, 24);
-const BG_CARD_HOVER: Color32 = Color32::from_rgb(34, 37, 46);
-const BG_CARD_ACTIVE: Color32 = Color32::from_rgb(42, 38, 28);
-const BORDER_SUBTLE: Color32 = Color32::from_rgb(42, 45, 56);
-const TEXT_PRIMARY: Color32 = Color32::from_rgb(235, 237, 242);
-const TEXT_SECONDARY: Color32 = Color32::from_rgb(154, 160, 174);
-const TEXT_MUTED: Color32 = Color32::from_rgb(104, 110, 124);
+// Classic PotPlayer gold/amber + Windows 11 dark Mica palette
+const BG_VIDEO: Color32 = Color32::from_rgb(0, 0, 0);
+const BG_SOLID_BAR: Color32 = Color32::from_rgb(22, 23, 29);
+const BG_SOLID_PANEL: Color32 = Color32::from_rgb(18, 19, 24);
+const BG_CARD_HOVER: Color32 = Color32::from_rgb(44, 48, 60);
+const BG_CARD_ACTIVE: Color32 = Color32::from_rgb(56, 48, 28);
+const TEXT_PRIMARY: Color32 = Color32::from_rgb(240, 242, 246);
+const TEXT_SECONDARY: Color32 = Color32::from_rgb(168, 174, 188);
+const TEXT_MUTED: Color32 = Color32::from_rgb(120, 126, 140);
 const ACCENT_GOLD: Color32 = Color32::from_rgb(245, 184, 46);
 const ACCENT_HW: Color32 = Color32::from_rgb(46, 204, 113);
 const ACCENT_HDR: Color32 = Color32::from_rgb(180, 120, 255);
@@ -31,8 +30,31 @@ const ACCENT_ERR: Color32 = Color32::from_rgb(235, 87, 87);
 
 const SPEED_PRESETS: &[f64] = &[0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0, 3.0];
 
+fn bg_bar_for(mode: BackdropMode) -> Color32 {
+    match mode {
+        BackdropMode::Mica => Color32::from_rgba_unmultiplied(24, 26, 33, 108),
+        BackdropMode::MicaAlt => Color32::from_rgba_unmultiplied(20, 22, 28, 138),
+        BackdropMode::SolidDark => BG_SOLID_BAR,
+    }
+}
+
+fn bg_panel_for(mode: BackdropMode) -> Color32 {
+    match mode {
+        BackdropMode::Mica => Color32::from_rgba_unmultiplied(20, 22, 28, 128),
+        BackdropMode::MicaAlt => Color32::from_rgba_unmultiplied(16, 18, 24, 152),
+        BackdropMode::SolidDark => BG_SOLID_PANEL,
+    }
+}
+
+fn border_for(mode: BackdropMode) -> Color32 {
+    match mode {
+        BackdropMode::SolidDark => Color32::from_rgb(42, 45, 56),
+        BackdropMode::Mica | BackdropMode::MicaAlt => Color32::from_rgba_unmultiplied(255, 255, 255, 22),
+    }
+}
+
 fn bg_bar_glass() -> Color32 {
-    Color32::from_rgba_unmultiplied(20, 21, 27, 226)
+    Color32::from_rgba_unmultiplied(16, 17, 22, 214)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -61,6 +83,7 @@ pub struct PotRustApp {
     dragging_seek: bool,
     seek_preview_pos: f64,
     osd: Option<OsdToast>,
+    hover_hint: Option<String>,
     last_mouse_pos: Option<Pos2>,
     last_mouse_move: Instant,
     last_title: String,
@@ -77,10 +100,14 @@ pub struct PotRustApp {
 impl PotRustApp {
     pub fn new(cc: &eframe::CreationContext<'_>, startup_files: Vec<PathBuf>) -> Self {
         install_cjk_fonts(&cc.egui_ctx);
-        apply_potplayer_theme(&cc.egui_ctx);
+        let config = AppConfig::load();
+        apply_potplayer_theme(&cc.egui_ctx, config.backdrop);
 
         let parent_hwnd = extract_win32_hwnd(cc);
-        let config = AppConfig::load();
+        if let Some(hwnd) = parent_hwnd {
+            apply_window_backdrop(hwnd, config.backdrop, false);
+        }
+
         let mut playlist = Playlist::new(config.repeat_mode);
         for p in &config.recent_playlist {
             if p.exists() {
@@ -143,6 +170,7 @@ impl PotRustApp {
             dragging_seek: false,
             seek_preview_pos: 0.0,
             osd: None,
+            hover_hint: None,
             last_mouse_pos: None,
             last_mouse_move: Instant::now(),
             last_title: String::new(),
@@ -154,6 +182,19 @@ impl PotRustApp {
             pending_click_pause: None,
             pending_backend_switch: None,
             gl_ctx,
+        }
+    }
+
+    /// Shows a hover tooltip safely: in OpenGL mode uses floating tooltip,
+    /// in D3D11 child-HWND mode writes to `hover_hint` rendered inside the top bar so it NEVER renders behind video.
+    fn hint(&mut self, resp: Response, text: &str) -> Response {
+        if self.snapshot.backend == RenderBackend::OpenGlOverlay {
+            resp.on_hover_text(text)
+        } else {
+            if resp.hovered() {
+                self.hover_hint = Some(text.to_string());
+            }
+            resp
         }
     }
 
@@ -290,10 +331,8 @@ impl PotRustApp {
     }
 
     fn open_files_dialog(&mut self, play_first: bool) {
-        let mut dialog = rfd::FileDialog::new().add_filter(
-            "媒体文件",
-            crate::playlist::MEDIA_EXTENSIONS,
-        );
+        let mut dialog =
+            rfd::FileDialog::new().add_filter("媒体文件", crate::playlist::MEDIA_EXTENSIONS);
         if let Some(dir) = &self.config.last_dir {
             if dir.exists() {
                 dialog = dialog.set_directory(dir);
@@ -441,6 +480,16 @@ impl PotRustApp {
         }
     }
 
+    fn set_backdrop(&mut self, mode: BackdropMode, ctx: &egui::Context) {
+        self.config.backdrop = mode;
+        apply_potplayer_theme(ctx, mode);
+        if let Some(hwnd) = self.parent_hwnd {
+            apply_window_backdrop(hwnd, mode, self.fullscreen);
+        }
+        self.show_osd(format!("背景材质: {}", mode.label()));
+        self.mark_config_dirty();
+    }
+
     fn set_hwdec(&mut self, mode: HwdecMode) {
         self.config.hwdec = mode;
         let backend = self.snapshot.backend;
@@ -459,8 +508,17 @@ impl PotRustApp {
 
     fn toggle_fullscreen(&mut self, ctx: &egui::Context) {
         self.fullscreen = !self.fullscreen;
+        if let Some(hwnd) = self.parent_hwnd {
+            apply_window_backdrop(hwnd, self.config.backdrop, self.fullscreen);
+        }
         ctx.send_viewport_cmd(ViewportCommand::Fullscreen(self.fullscreen));
-        self.last_mouse_move = Instant::now();
+        if self.fullscreen {
+            // Immediately enter pure 0px-chrome edge-to-edge fullscreen
+            self.last_mouse_move = Instant::now() - Duration::from_secs(10);
+        } else {
+            self.last_mouse_move = Instant::now();
+        }
+        ctx.request_repaint();
     }
 
     fn toggle_always_on_top(&mut self, ctx: &egui::Context) {
@@ -618,12 +676,10 @@ impl PotRustApp {
                     self.show_osd(format!("A-B 循环 A 点: {}", format_time(a)));
                 }
             }
-            ShortcutAction::SetLoopB => {
-                match self.with_engine(|e| e.set_ab_loop_b()) {
-                    Some(Some(b)) => self.show_osd(format!("A-B 循环 B 点: {}", format_time(b))),
-                    _ => self.show_osd("B 点需晚于 A 点"),
-                }
-            }
+            ShortcutAction::SetLoopB => match self.with_engine(|e| e.set_ab_loop_b()) {
+                Some(Some(b)) => self.show_osd(format!("A-B 循环 B 点: {}", format_time(b))),
+                _ => self.show_osd("B 点需晚于 A 点"),
+            },
             ShortcutAction::ClearLoop => {
                 self.with_engine(|e| e.clear_ab_loop());
                 self.show_osd("已清除 A-B 循环");
@@ -733,15 +789,16 @@ impl PotRustApp {
         };
 
         ui.horizontal_centered(|ui| {
-            ui.add_space(6.0);
-            ui.label(RichText::new("●").color(ACCENT_GOLD).size(13.0).strong());
-            ui.label(RichText::new("PotRust").color(ACCENT_GOLD).strong().size(13.5));
+            ui.add_space(8.0);
+            ui.label(RichText::new("●").color(ACCENT_GOLD).size(12.5).strong());
+            ui.label(RichText::new("PotRust").color(ACCENT_GOLD).strong().size(13.0));
             ui.separator();
 
+            // Priority: OSD toast > hover hint (never occluded by D3D11 HWND!) > current filename
             if let Some(osd_text) = self.active_osd_text() {
                 egui::Frame::NONE
-                    .fill(Color32::from_rgb(44, 38, 22))
-                    .stroke(Stroke::new(1.0_f32, ACCENT_GOLD.gamma_multiply(0.7)))
+                    .fill(Color32::from_rgba_unmultiplied(64, 52, 22, 180))
+                    .stroke(Stroke::new(1.0_f32, ACCENT_GOLD.gamma_multiply(0.75)))
                     .corner_radius(CornerRadius::same(4))
                     .inner_margin(Margin::symmetric(8, 2))
                     .show(ui, |ui| {
@@ -749,88 +806,81 @@ impl PotRustApp {
                             RichText::new(osd_text)
                                 .color(ACCENT_GOLD)
                                 .strong()
-                                .size(11.8),
+                                .size(11.6),
                         );
                     });
+            } else if let Some(hint) = self.hover_hint.as_deref() {
+                ui.label(
+                    RichText::new(hint)
+                        .color(Color32::from_rgb(205, 214, 232))
+                        .size(11.8),
+                );
             } else {
                 ui.add(
-                    egui::Label::new(RichText::new(title).color(TEXT_PRIMARY).size(12.5))
+                    egui::Label::new(RichText::new(title).color(TEXT_PRIMARY).size(12.4))
                         .truncate(),
                 );
             }
 
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                ui.add_space(6.0);
+                ui.add_space(8.0);
 
-                if ui
-                    .selectable_label(
-                        self.config.show_playlist && self.side_tab == SideTab::Shortcuts,
-                        RichText::new("?").size(12.5),
-                    )
-                    .on_hover_text("快捷键速查")
-                    .clicked()
-                {
+                let r = ui.selectable_label(
+                    self.config.show_playlist && self.side_tab == SideTab::Shortcuts,
+                    RichText::new("?").size(12.5),
+                );
+                if self.hint(r, "快捷键速查").clicked() {
                     self.open_tab(SideTab::Shortcuts);
                 }
 
-                if ui
-                    .selectable_label(
-                        self.config.show_playlist && self.side_tab == SideTab::VideoHdr,
-                        RichText::new("画面/HDR").size(11.5),
-                    )
-                    .on_hover_text("渲染后端 / 硬解 / HDR / 比例 / 旋转")
+                let r = ui.selectable_label(
+                    self.config.show_playlist && self.side_tab == SideTab::VideoHdr,
+                    RichText::new("画面/HDR").size(11.5),
+                );
+                if self
+                    .hint(r, "渲染后端 / Mica 材质 / 硬解 / HDR / 比例 / 旋转")
                     .clicked()
                 {
                     self.open_tab(SideTab::VideoHdr);
                 }
 
-                if ui
-                    .selectable_label(
-                        self.config.show_playlist && self.side_tab == SideTab::Tracks,
-                        RichText::new("音轨/字幕").size(11.5),
-                    )
-                    .on_hover_text("切换音轨、字幕轨、外挂字幕、字幕延迟")
+                let r = ui.selectable_label(
+                    self.config.show_playlist && self.side_tab == SideTab::Tracks,
+                    RichText::new("音轨/字幕").size(11.5),
+                );
+                if self
+                    .hint(r, "切换音轨、字幕轨、外挂字幕、字幕延迟")
                     .clicked()
                 {
                     self.open_tab(SideTab::Tracks);
                 }
 
-                if ui
-                    .selectable_label(
-                        self.config.show_playlist && self.side_tab == SideTab::Playlist,
-                        RichText::new("播放列表").size(11.5),
-                    )
-                    .on_hover_text("播放列表 (F6 / L)")
-                    .clicked()
-                {
+                let r = ui.selectable_label(
+                    self.config.show_playlist && self.side_tab == SideTab::Playlist,
+                    RichText::new("播放列表").size(11.5),
+                );
+                if self.hint(r, "播放列表 (F6 / L)").clicked() {
                     self.open_tab(SideTab::Playlist);
                 }
 
-                if ui
-                    .selectable_label(
-                        self.config.always_on_top,
-                        RichText::new(if self.config.always_on_top {
-                            "已置顶"
-                        } else {
-                            "置顶"
-                        })
-                        .size(11.5),
-                    )
-                    .on_hover_text("窗口置顶 (Ctrl+T)")
-                    .clicked()
-                {
+                let r = ui.selectable_label(
+                    self.config.always_on_top,
+                    RichText::new(if self.config.always_on_top {
+                        "已置顶"
+                    } else {
+                        "置顶"
+                    })
+                    .size(11.5),
+                );
+                if self.hint(r, "窗口置顶 (Ctrl+T)").clicked() {
                     self.toggle_always_on_top(ctx);
                 }
 
-                if ui
-                    .button(RichText::new("打开").size(11.5))
-                    .on_hover_text("打开媒体文件 (Ctrl+O)")
-                    .clicked()
-                {
+                let r = ui.button(RichText::new("打开").size(11.5));
+                if self.hint(r, "打开媒体文件 (Ctrl+O)").clicked() {
                     self.open_files_dialog(true);
                 }
 
-                // Live badges (click opens VideoHdr panel — zero HWND clipping!)
                 let hw_color = if !self.snapshot.has_media {
                     TEXT_MUTED
                 } else if self.snapshot.is_hwdec_active() {
@@ -838,31 +888,25 @@ impl PotRustApp {
                 } else {
                     ACCENT_GOLD
                 };
-                if ui
-                    .button(
-                        RichText::new(self.snapshot.hwdec_badge())
-                            .color(hw_color)
-                            .strong()
-                            .size(11.0),
-                    )
-                    .on_hover_text("点击切换硬解/渲染后端 (Ctrl+H)")
-                    .clicked()
-                {
+                let r = ui.button(
+                    RichText::new(self.snapshot.hwdec_badge())
+                        .color(hw_color)
+                        .strong()
+                        .size(11.0),
+                );
+                if self.hint(r, "点击切换硬解 / 渲染后端 (Ctrl+H)").clicked() {
                     self.side_tab = SideTab::VideoHdr;
                     self.config.show_playlist = true;
                 }
 
                 if let Some(hdr_badge) = self.snapshot.hdr_badge() {
-                    if ui
-                        .button(
-                            RichText::new(hdr_badge)
-                                .color(ACCENT_HDR)
-                                .strong()
-                                .size(11.0),
-                        )
-                        .on_hover_text("HDR 色域/色调映射设置")
-                        .clicked()
-                    {
+                    let r = ui.button(
+                        RichText::new(hdr_badge)
+                            .color(ACCENT_HDR)
+                            .strong()
+                            .size(11.0),
+                    );
+                    if self.hint(r, "HDR 色域与色调映射设置").clicked() {
                         self.side_tab = SideTab::VideoHdr;
                         self.config.show_playlist = true;
                     }
@@ -885,7 +929,8 @@ impl PotRustApp {
 
     fn render_bottom_bar(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         ui.vertical(|ui| {
-            // 1. Seek Timeline Bar with A-B Loop Range Highlight
+            // 1. Seek Timeline Bar — timestamp preview is rendered STRICTLY INSIDE the bottom panel
+            //    so it can NEVER be clipped behind the D3D11 child HWND!
             let duration = self.snapshot.duration.max(0.0);
             let cur_pos = if self.dragging_seek {
                 self.seek_preview_pos
@@ -894,24 +939,25 @@ impl PotRustApp {
             };
 
             let (bar_rect, bar_resp) = ui.allocate_exact_size(
-                Vec2::new(ui.available_width(), 18.0),
+                Vec2::new(ui.available_width(), 28.0),
                 Sense::click_and_drag(),
             );
             let painter = ui.painter_at(bar_rect);
 
+            let line_y = bar_rect.bottom() - 8.0;
             let track_h = if bar_resp.hovered() || self.dragging_seek {
-                5.5
+                5.0
             } else {
                 3.5
             };
             let track_rect = Rect::from_center_size(
-                bar_rect.center(),
-                Vec2::new((bar_rect.width() - 16.0).max(10.0), track_h),
+                Pos2::new(bar_rect.center().x, line_y),
+                Vec2::new((bar_rect.width() - 20.0).max(10.0), track_h),
             );
             painter.rect_filled(
                 track_rect,
                 CornerRadius::same(3),
-                Color32::from_rgb(52, 55, 68),
+                Color32::from_rgba_unmultiplied(255, 255, 255, 42),
             );
 
             // A-B loop range highlight
@@ -930,16 +976,16 @@ impl PotRustApp {
                             painter.rect_filled(
                                 loop_rect,
                                 CornerRadius::same(2),
-                                ACCENT_LOOP.gamma_multiply(0.45),
+                                ACCENT_LOOP.gamma_multiply(0.5),
                             );
                         }
                         painter.line_segment(
-                            [Pos2::new(bx, bar_rect.top() + 1.0), Pos2::new(bx, bar_rect.bottom() - 1.0)],
+                            [Pos2::new(bx, line_y - 6.0), Pos2::new(bx, line_y + 6.0)],
                             Stroke::new(2.0_f32, ACCENT_LOOP),
                         );
                     }
                     painter.line_segment(
-                        [Pos2::new(ax, bar_rect.top() + 1.0), Pos2::new(ax, bar_rect.bottom() - 1.0)],
+                        [Pos2::new(ax, line_y - 6.0), Pos2::new(ax, line_y + 6.0)],
                         Stroke::new(2.0_f32, ACCENT_LOOP),
                     );
                 }
@@ -957,9 +1003,9 @@ impl PotRustApp {
             }
 
             if bar_resp.hovered() || self.dragging_seek {
-                let knob_pos = Pos2::new(track_rect.left() + fill_w, track_rect.center().y);
-                painter.circle_filled(knob_pos, 6.0, ACCENT_GOLD);
-                painter.circle_stroke(knob_pos, 6.0, Stroke::new(1.5_f32, Color32::WHITE));
+                let knob_pos = Pos2::new(track_rect.left() + fill_w, line_y);
+                painter.circle_filled(knob_pos, 5.5, ACCENT_GOLD);
+                painter.circle_stroke(knob_pos, 5.5, Stroke::new(1.5_f32, Color32::WHITE));
             }
 
             if duration > 0.01 {
@@ -968,19 +1014,38 @@ impl PotRustApp {
                         ((pointer.x - track_rect.left()) / track_rect.width()).clamp(0.0, 1.0);
                     let htime = duration * hfrac as f64;
                     if bar_resp.hovered() || self.dragging_seek {
-                        egui::show_tooltip_at(
-                            ctx,
-                            ui.layer_id(),
-                            Id::new("seek_hover_tip"),
-                            Pos2::new(pointer.x - 24.0, bar_rect.top() - 28.0),
-                            |ui| {
-                                ui.label(
-                                    RichText::new(format_time(htime))
-                                        .color(ACCENT_GOLD)
-                                        .monospace()
-                                        .size(12.0),
-                                );
-                            },
+                        // Draw hover timestamp chip STRICTLY inside bar_rect upper lane (zero HWND clipping!)
+                        let tip_text = format_time(htime);
+                        let tip_w = (tip_text.len() as f32) * 7.2 + 14.0;
+                        let tip_x = pointer
+                            .x
+                            .clamp(track_rect.left() + tip_w * 0.5, track_rect.right() - tip_w * 0.5);
+                        let tip_rect = Rect::from_center_size(
+                            Pos2::new(tip_x, bar_rect.top() + 8.0),
+                            Vec2::new(tip_w, 15.0),
+                        );
+                        painter.rect_filled(
+                            tip_rect,
+                            CornerRadius::same(3),
+                            Color32::from_rgba_unmultiplied(15, 16, 22, 232),
+                        );
+                        painter.rect_stroke(
+                            tip_rect,
+                            CornerRadius::same(3),
+                            Stroke::new(1.0_f32, ACCENT_GOLD.gamma_multiply(0.7)),
+                            egui::StrokeKind::Inside,
+                        );
+                        painter.text(
+                            tip_rect.center(),
+                            Align2::CENTER_CENTER,
+                            tip_text,
+                            FontId::monospace(10.8),
+                            ACCENT_GOLD,
+                        );
+                        // Cursor guide tick
+                        painter.line_segment(
+                            [Pos2::new(pointer.x, line_y - 5.0), Pos2::new(pointer.x, line_y + 5.0)],
+                            Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 150)),
                         );
                     }
                     if bar_resp.dragged() || bar_resp.drag_started() {
@@ -1001,7 +1066,7 @@ impl PotRustApp {
 
             // 2. Transport Controls Row
             ui.horizontal_centered(|ui| {
-                ui.add_space(6.0);
+                ui.add_space(8.0);
                 let play_label = if !self.snapshot.has_media || self.snapshot.paused {
                     "▶ 播放"
                 } else {
@@ -1015,33 +1080,25 @@ impl PotRustApp {
                 )
                 .fill(ACCENT_GOLD)
                 .min_size(Vec2::new(62.0, 26.0));
-                if ui.add(play_btn).on_hover_text("播放 / 暂停 (Space)").clicked() {
+                let r = ui.add(play_btn);
+                if self.hint(r, "播放 / 暂停 (Space)").clicked() {
                     self.toggle_pause();
                 }
 
-                if ui
-                    .add(egui::Button::new("■").min_size(Vec2::new(26.0, 26.0)))
-                    .on_hover_text("停止 (F4)")
-                    .clicked()
-                {
+                let r = ui.add(egui::Button::new("■").min_size(Vec2::new(26.0, 26.0)));
+                if self.hint(r, "停止 (F4)").clicked() {
                     self.save_current_resume_pos();
                     self.with_engine(|e| e.stop());
                     self.show_osd("■ 已停止");
                 }
-                if ui
-                    .add(egui::Button::new("⏮").min_size(Vec2::new(26.0, 26.0)))
-                    .on_hover_text("上一个 (PageUp)")
-                    .clicked()
-                {
+                let r = ui.add(egui::Button::new("⏮").min_size(Vec2::new(26.0, 26.0)));
+                if self.hint(r, "上一个 (PageUp)").clicked() {
                     if let Some(idx) = self.playlist.prev_index() {
                         self.play_index(idx);
                     }
                 }
-                if ui
-                    .add(egui::Button::new("⏭").min_size(Vec2::new(26.0, 26.0)))
-                    .on_hover_text("下一个 (PageDown)")
-                    .clicked()
-                {
+                let r = ui.add(egui::Button::new("⏭").min_size(Vec2::new(26.0, 26.0)));
+                if self.hint(r, "下一个 (PageDown)").clicked() {
                     if let Some(idx) = self.playlist.next_index(false) {
                         self.play_index(idx);
                     }
@@ -1057,17 +1114,16 @@ impl PotRustApp {
 
                 ui.separator();
 
-                // Quick A-B Loop buttons
                 let a_label = self
                     .snapshot
                     .ab_loop_a
                     .map(|a| format!("A:{}", format_time(a)))
                     .unwrap_or_else(|| "A".to_string());
-                if ui
-                    .selectable_label(self.snapshot.ab_loop_a.is_some(), RichText::new(a_label).size(11.0))
-                    .on_hover_text("设置 A 点 ([)")
-                    .clicked()
-                {
+                let r = ui.selectable_label(
+                    self.snapshot.ab_loop_a.is_some(),
+                    RichText::new(a_label).size(11.0),
+                );
+                if self.hint(r, "设置 A-B 循环 A 点 ([)").clicked() {
                     if let Some(Some(a)) = self.with_engine(|e| e.set_ab_loop_a()) {
                         self.show_osd(format!("A 点: {}", format_time(a)));
                     }
@@ -1077,52 +1133,50 @@ impl PotRustApp {
                     .ab_loop_b
                     .map(|b| format!("B:{}", format_time(b)))
                     .unwrap_or_else(|| "B".to_string());
-                if ui
-                    .selectable_label(self.snapshot.ab_loop_b.is_some(), RichText::new(b_label).size(11.0))
-                    .on_hover_text("设置 B 点 (])")
-                    .clicked()
-                {
+                let r = ui.selectable_label(
+                    self.snapshot.ab_loop_b.is_some(),
+                    RichText::new(b_label).size(11.0),
+                );
+                if self.hint(r, "设置 A-B 循环 B 点 (])").clicked() {
                     match self.with_engine(|e| e.set_ab_loop_b()) {
                         Some(Some(b)) => self.show_osd(format!("B 点: {}", format_time(b))),
                         _ => self.show_osd("B 点需晚于 A 点"),
                     }
                 }
-                if (self.snapshot.ab_loop_a.is_some() || self.snapshot.ab_loop_b.is_some())
-                    && ui
-                        .small_button("×AB")
-                        .on_hover_text("清除 A-B 循环 (\\)")
-                        .clicked()
-                {
-                    self.with_engine(|e| e.clear_ab_loop());
-                    self.show_osd("已清除 A-B 循环");
+                if self.snapshot.ab_loop_a.is_some() || self.snapshot.ab_loop_b.is_some() {
+                    let r = ui.small_button("×AB");
+                    if self.hint(r, "清除 A-B 循环 (\\)").clicked() {
+                        self.with_engine(|e| e.clear_ab_loop());
+                        self.show_osd("已清除 A-B 循环");
+                    }
                 }
 
-                if ui
-                    .button(RichText::new("截图").size(11.5))
-                    .on_hover_text("截图到 图片/PotRust_Screenshots (Ctrl+E / Ctrl+S)")
+                let r = ui.button(RichText::new("截图").size(11.5));
+                if self
+                    .hint(r, "截图到 图片/PotRust_Screenshots (Ctrl+E / Ctrl+S)")
                     .clicked()
                 {
                     self.take_screenshot();
                 }
 
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    ui.add_space(6.0);
+                    ui.add_space(8.0);
                     let fs_text = if self.fullscreen { "退出全屏" } else { "全屏" };
-                    if ui
-                        .add(egui::Button::new(fs_text).min_size(Vec2::new(48.0, 26.0)))
-                        .on_hover_text("全屏切换 (Enter / 双击画面)")
+                    let r = ui.add(egui::Button::new(fs_text).min_size(Vec2::new(48.0, 26.0)));
+                    if self
+                        .hint(r, "全屏切换 (F11 / Enter / 双击画面)")
                         .clicked()
                     {
                         self.toggle_fullscreen(ctx);
                     }
 
-                    // Volume slider
                     let mut vol = self.snapshot.volume;
                     let slider = egui::Slider::new(&mut vol, 0.0..=150.0)
                         .show_value(false)
                         .trailing_fill(true);
                     ui.spacing_mut().slider_width = 76.0;
-                    if ui.add(slider).on_hover_text("音量 (↑/↓ 或滚轮)").changed() {
+                    let r = ui.add(slider);
+                    if self.hint(r, "音量 (↑/↓ 或滚轮)").changed() {
                         self.with_engine(|e| e.set_volume(vol));
                         self.snapshot.volume = vol;
                         self.mark_config_dirty();
@@ -1133,25 +1187,18 @@ impl PotRustApp {
                     } else {
                         format!("{:.0}%", self.snapshot.volume)
                     };
-                    if ui
-                        .add(
-                            egui::Button::new(RichText::new(mute_label).size(11.0))
-                                .min_size(Vec2::new(40.0, 26.0)),
-                        )
-                        .on_hover_text("静音切换 (M)")
-                        .clicked()
-                    {
+                    let r = ui.add(
+                        egui::Button::new(RichText::new(mute_label).size(11.0))
+                            .min_size(Vec2::new(40.0, 26.0)),
+                    );
+                    if self.hint(r, "静音切换 (M)").clicked() {
                         self.with_engine(|e| e.toggle_mute());
                         self.snapshot.muted = !self.snapshot.muted;
                         self.mark_config_dirty();
                     }
 
-                    // Speed cycle buttons (safe on D3D11 HWND without popup clipping)
-                    if ui
-                        .small_button("+")
-                        .on_hover_text("加速 +0.1x (C)")
-                        .clicked()
-                    {
+                    let r = ui.small_button("+");
+                    if self.hint(r, "加速 +0.1x (C)").clicked() {
                         let target = ((self.snapshot.speed + 0.1) * 10.0).round() / 10.0;
                         let target = target.clamp(0.25, 4.0);
                         self.with_engine(|e| e.set_speed(target));
@@ -1159,21 +1206,15 @@ impl PotRustApp {
                         self.show_osd(format!("速度 {target:.2}x"));
                         self.mark_config_dirty();
                     }
-                    if ui
-                        .button(RichText::new(format!("{:.2}x", self.snapshot.speed)).size(11.0))
-                        .on_hover_text("点击重置为 1.00x (Z)")
-                        .clicked()
-                    {
+                    let r = ui.button(RichText::new(format!("{:.2}x", self.snapshot.speed)).size(11.0));
+                    if self.hint(r, "点击重置为 1.00x (Z)").clicked() {
                         self.with_engine(|e| e.set_speed(1.0));
                         self.snapshot.speed = 1.0;
                         self.show_osd("速度 1.00x");
                         self.mark_config_dirty();
                     }
-                    if ui
-                        .small_button("-")
-                        .on_hover_text("减速 -0.1x (X)")
-                        .clicked()
-                    {
+                    let r = ui.small_button("-");
+                    if self.hint(r, "减速 -0.1x (X)").clicked() {
                         let target = ((self.snapshot.speed - 0.1) * 10.0).round() / 10.0;
                         let target = target.clamp(0.25, 4.0);
                         self.with_engine(|e| e.set_speed(target));
@@ -1182,11 +1223,8 @@ impl PotRustApp {
                         self.mark_config_dirty();
                     }
 
-                    if ui
-                        .button(RichText::new(self.playlist.repeat_mode.badge()).size(11.0))
-                        .on_hover_text("切换循环模式")
-                        .clicked()
-                    {
+                    let r = ui.button(RichText::new(self.playlist.repeat_mode.badge()).size(11.0));
+                    if self.hint(r, "切换循环模式").clicked() {
                         self.playlist.repeat_mode = self.playlist.repeat_mode.next();
                         self.show_osd(self.playlist.repeat_mode.label());
                         self.mark_config_dirty();
@@ -1196,9 +1234,9 @@ impl PotRustApp {
         });
     }
 
-    fn render_side_panel(&mut self, ui: &mut egui::Ui) {
+    fn render_side_panel(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         ui.vertical(|ui| {
-            ui.add_space(4.0);
+            ui.add_space(5.0);
             ui.horizontal(|ui| {
                 ui.add_space(6.0);
                 for (tab, label) in [
@@ -1220,7 +1258,7 @@ impl PotRustApp {
             match self.side_tab {
                 SideTab::Playlist => self.render_playlist_tab(ui),
                 SideTab::Tracks => self.render_tracks_tab(ui),
-                SideTab::VideoHdr => self.render_video_hdr_tab(ui),
+                SideTab::VideoHdr => self.render_video_hdr_tab(ui, ctx),
                 SideTab::Shortcuts => self.render_shortcuts_tab(ui),
             }
         });
@@ -1236,18 +1274,17 @@ impl PotRustApp {
             );
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.add_space(6.0);
-                if ui.small_button("清空").on_hover_text("清空列表").clicked() {
+                let r = ui.small_button("清空");
+                if self.hint(r, "清空播放列表").clicked() {
                     self.playlist.clear();
                     self.mark_config_dirty();
                 }
-                if ui
-                    .small_button("+目录")
-                    .on_hover_text("添加文件夹 (Ctrl+D)")
-                    .clicked()
-                {
+                let r = ui.small_button("+目录");
+                if self.hint(r, "添加文件夹 (Ctrl+D)").clicked() {
                     self.open_folder_dialog(false);
                 }
-                if ui.small_button("+文件").on_hover_text("添加文件").clicked() {
+                let r = ui.small_button("+文件");
+                if self.hint(r, "添加文件到播放列表").clicked() {
                     self.open_files_dialog(false);
                 }
             });
@@ -1267,6 +1304,8 @@ impl PotRustApp {
         let mut action_play: Option<usize> = None;
         let mut action_remove: Option<usize> = None;
         let mut action_move: Option<(usize, usize)> = None;
+        let mut pending_hint: Option<String> = None;
+        let is_gl = self.snapshot.backend == RenderBackend::OpenGlOverlay;
 
         egui::ScrollArea::vertical()
             .auto_shrink([false, false])
@@ -1294,20 +1333,21 @@ impl PotRustApp {
                     }
                     let is_cur = self.playlist.current == Some(idx);
                     let row_bg = if is_cur {
-                        BG_CARD_ACTIVE
+                        BG_CARD_ACTIVE.gamma_multiply(0.82)
                     } else {
                         Color32::TRANSPARENT
                     };
 
                     let row = egui::Frame::NONE
                         .fill(row_bg)
+                        .corner_radius(CornerRadius::same(4))
                         .inner_margin(Margin::symmetric(8, 5))
                         .show(ui, |ui| {
                             ui.set_min_width(ui.available_width());
                             ui.horizontal(|ui| {
                                 if is_cur {
                                     let (bar_r, _) = ui.allocate_exact_size(
-                                        Vec2::new(3.0, 22.0),
+                                        Vec2::new(3.0, 20.0),
                                         Sense::hover(),
                                     );
                                     ui.painter().rect_filled(
@@ -1332,25 +1372,27 @@ impl PotRustApp {
                                     .truncate()
                                     .sense(Sense::click()),
                                 );
-                                if name_resp
-                                    .on_hover_text(item.path.to_string_lossy().as_ref())
-                                    .double_clicked()
-                                {
+                                let path_str = item.path.to_string_lossy().into_owned();
+                                let name_resp = if is_gl {
+                                    name_resp.on_hover_text(&path_str)
+                                } else {
+                                    if name_resp.hovered() {
+                                        pending_hint = Some(path_str);
+                                    }
+                                    name_resp
+                                };
+                                if name_resp.double_clicked() {
                                     action_play = Some(idx);
                                 }
 
                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                    if ui.small_button("×").on_hover_text("移除").clicked() {
+                                    if ui.small_button("×").clicked() {
                                         action_remove = Some(idx);
                                     }
-                                    if idx + 1 < total
-                                        && ui.small_button("↓").on_hover_text("下移").clicked()
-                                    {
+                                    if idx + 1 < total && ui.small_button("↓").clicked() {
                                         action_move = Some((idx, idx + 1));
                                     }
-                                    if idx > 0
-                                        && ui.small_button("↑").on_hover_text("上移").clicked()
-                                    {
+                                    if idx > 0 && ui.small_button("↑").clicked() {
                                         action_move = Some((idx, idx - 1));
                                     }
                                     if !item.ext.is_empty() {
@@ -1366,8 +1408,8 @@ impl PotRustApp {
                     if resp.hovered() && !is_cur {
                         ui.painter().rect_filled(
                             resp.rect,
-                            CornerRadius::same(2),
-                            BG_CARD_HOVER.gamma_multiply(0.45),
+                            CornerRadius::same(4),
+                            BG_CARD_HOVER.gamma_multiply(0.35),
                         );
                     }
                     if resp.double_clicked() {
@@ -1376,6 +1418,9 @@ impl PotRustApp {
                 }
             });
 
+        if let Some(h) = pending_hint {
+            self.hover_hint = Some(h);
+        }
         if let Some(idx) = action_play {
             self.play_index(idx);
         } else if let Some(idx) = action_remove {
@@ -1392,10 +1437,14 @@ impl PotRustApp {
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 ui.add_space(4.0);
-                // Audio Tracks
                 ui.horizontal(|ui| {
                     ui.add_space(8.0);
-                    ui.label(RichText::new("音轨 (Alt+A 切换)").color(ACCENT_GOLD).strong().size(12.5));
+                    ui.label(
+                        RichText::new("音轨 (Alt+A 切换)")
+                            .color(ACCENT_GOLD)
+                            .strong()
+                            .size(12.5),
+                    );
                 });
                 ui.add_space(4.0);
                 let active_aid = self.snapshot.active_audio_id();
@@ -1423,7 +1472,10 @@ impl PotRustApp {
                     ui.horizontal(|ui| {
                         ui.add_space(8.0);
                         if ui
-                            .selectable_label(active_aid.is_none(), RichText::new("静音/禁用音轨").size(11.5))
+                            .selectable_label(
+                                active_aid.is_none(),
+                                RichText::new("静音/禁用音轨").size(11.5),
+                            )
                             .clicked()
                         {
                             select_audio = Some(None);
@@ -1442,15 +1494,19 @@ impl PotRustApp {
                 ui.separator();
                 ui.add_space(6.0);
 
-                // Subtitle Tracks
                 ui.horizontal(|ui| {
                     ui.add_space(8.0);
-                    ui.label(RichText::new("字幕轨 (S 切换)").color(ACCENT_GOLD).strong().size(12.5));
+                    ui.label(
+                        RichText::new("字幕轨 (S 切换)")
+                            .color(ACCENT_GOLD)
+                            .strong()
+                            .size(12.5),
+                    );
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         ui.add_space(8.0);
-                        if ui
-                            .small_button("加载外挂字幕")
-                            .on_hover_text("Alt+O，或直接将 .srt/.ass/.vtt 拖入窗口")
+                        let r = ui.small_button("加载外挂字幕");
+                        if self
+                            .hint(r, "Alt+O，或直接将 .srt/.ass/.vtt 拖入窗口")
                             .clicked()
                         {
                             self.open_external_subtitle_dialog();
@@ -1515,7 +1571,6 @@ impl PotRustApp {
                 ui.separator();
                 ui.add_space(6.0);
 
-                // Subtitle Delay
                 ui.horizontal(|ui| {
                     ui.add_space(8.0);
                     ui.label(
@@ -1535,7 +1590,8 @@ impl PotRustApp {
                             }
                         }
                     }
-                    if ui.small_button("重置").on_hover_text("/").clicked() {
+                    let r = ui.small_button("重置");
+                    if self.hint(r, "重置字幕延迟 (/)").clicked() {
                         self.with_engine(|e| e.reset_sub_delay());
                         self.show_osd("字幕延迟 0.00s");
                     }
@@ -1559,7 +1615,7 @@ impl PotRustApp {
             });
     }
 
-    fn render_video_hdr_tab(&mut self, ui: &mut egui::Ui) {
+    fn render_video_hdr_tab(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         egui::ScrollArea::vertical()
             .auto_shrink([false, false])
             .show(ui, |ui| {
@@ -1567,8 +1623,33 @@ impl PotRustApp {
                     ui.add_space(8.0);
                 };
 
-                // Render Backend
+                // Backdrop (Windows 11 Mica / Mica Alt / Solid)
                 ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    pad(ui);
+                    ui.label(RichText::new("背景材质 (Win11)").color(ACCENT_GOLD).strong().size(12.5));
+                });
+                for mode in BackdropMode::ALL {
+                    ui.horizontal(|ui| {
+                        pad(ui);
+                        if ui
+                            .selectable_label(
+                                self.config.backdrop == mode,
+                                RichText::new(mode.label()).size(11.6),
+                            )
+                            .clicked()
+                            && self.config.backdrop != mode
+                        {
+                            self.set_backdrop(mode, ctx);
+                        }
+                    });
+                }
+
+                ui.add_space(8.0);
+                ui.separator();
+                ui.add_space(6.0);
+
+                // Render Backend
                 ui.horizontal(|ui| {
                     pad(ui);
                     ui.label(RichText::new("渲染后端").color(ACCENT_GOLD).strong().size(12.5));
@@ -1577,7 +1658,10 @@ impl PotRustApp {
                     ui.horizontal(|ui| {
                         pad(ui);
                         if ui
-                            .selectable_label(self.snapshot.backend == b, RichText::new(b.label()).size(11.6))
+                            .selectable_label(
+                                self.snapshot.backend == b,
+                                RichText::new(b.label()).size(11.6),
+                            )
                             .clicked()
                             && self.snapshot.backend != b
                         {
@@ -1603,7 +1687,12 @@ impl PotRustApp {
                 // Hardware Decoding
                 ui.horizontal(|ui| {
                     pad(ui);
-                    ui.label(RichText::new("硬件解码 (Ctrl+H)").color(ACCENT_GOLD).strong().size(12.5));
+                    ui.label(
+                        RichText::new("硬件解码 (Ctrl+H)")
+                            .color(ACCENT_GOLD)
+                            .strong()
+                            .size(12.5),
+                    );
                 });
                 let backend = self.snapshot.backend;
                 for mode in HwdecMode::ALL {
@@ -1628,7 +1717,12 @@ impl PotRustApp {
                 // HDR / Tone Mapping
                 ui.horizontal(|ui| {
                     pad(ui);
-                    ui.label(RichText::new("HDR 与色调映射").color(ACCENT_HDR).strong().size(12.5));
+                    ui.label(
+                        RichText::new("HDR 与色调映射")
+                            .color(ACCENT_HDR)
+                            .strong()
+                            .size(12.5),
+                    );
                 });
                 for mode in HdrMode::ALL {
                     ui.horizontal(|ui| {
@@ -1687,7 +1781,12 @@ impl PotRustApp {
                 // Rotation & Mirror
                 ui.horizontal(|ui| {
                     pad(ui);
-                    ui.label(RichText::new("旋转 / 镜像 (Ctrl+R)").color(ACCENT_GOLD).strong().size(12.5));
+                    ui.label(
+                        RichText::new("旋转 / 镜像 (Ctrl+R)")
+                            .color(ACCENT_GOLD)
+                            .strong()
+                            .size(12.5),
+                    );
                 });
                 ui.horizontal_wrapped(|ui| {
                     pad(ui);
@@ -1703,18 +1802,12 @@ impl PotRustApp {
                 });
                 ui.horizontal(|ui| {
                     pad(ui);
-                    if ui
-                        .selectable_label(self.snapshot.hflip, "水平镜像")
-                        .clicked()
-                    {
+                    if ui.selectable_label(self.snapshot.hflip, "水平镜像").clicked() {
                         if let Some(on) = self.with_engine(|e| e.toggle_hflip()) {
                             self.show_osd(if on { "水平镜像: 开" } else { "水平镜像: 关" });
                         }
                     }
-                    if ui
-                        .selectable_label(self.snapshot.vflip, "垂直翻转")
-                        .clicked()
-                    {
+                    if ui.selectable_label(self.snapshot.vflip, "垂直翻转").clicked() {
                         if let Some(on) = self.with_engine(|e| e.toggle_vflip()) {
                             self.show_osd(if on { "垂直翻转: 开" } else { "垂直翻转: 关" });
                         }
@@ -1725,7 +1818,6 @@ impl PotRustApp {
                 ui.separator();
                 ui.add_space(6.0);
 
-                // Playback Speed Presets
                 ui.horizontal(|ui| {
                     pad(ui);
                     ui.label(RichText::new("倍速预设").color(ACCENT_GOLD).strong().size(12.5));
@@ -1752,7 +1844,6 @@ impl PotRustApp {
                 ui.separator();
                 ui.add_space(6.0);
 
-                // Resume playback & Screenshot dir
                 ui.horizontal(|ui| {
                     pad(ui);
                     let mut resume = self.config.resume_enabled;
@@ -1788,7 +1879,7 @@ impl PotRustApp {
                     .show(ui, |ui| {
                         let rows = [
                             ("Space / 单击", "播放 / 暂停"),
-                            ("Enter / 双击", "全屏切换"),
+                            ("F11 / Enter / 双击", "全屏切换"),
                             ("Esc", "退出全屏"),
                             ("← / →", "±5 秒"),
                             ("Shift + ← / →", "±30 秒"),
@@ -1820,13 +1911,31 @@ impl PotRustApp {
             });
     }
 
-    fn sync_win32_host_geometry(&self, ctx: &egui::Context, rect: Rect) {
+    fn sync_win32_host_geometry(&self, ctx: &egui::Context, rect: Rect, pure_fullscreen: bool) {
         let should_show = self.snapshot.has_media && self.init_error.is_none();
-        let ppp = ctx.pixels_per_point();
-        let x = (rect.left() * ppp).round() as i32;
-        let y = (rect.top() * ppp).round() as i32;
-        let w = (rect.width() * ppp).round() as i32;
-        let h = (rect.height() * ppp).round() as i32;
+        let (x, y, w, h) = if pure_fullscreen {
+            if let Some(hwnd) = self.parent_hwnd {
+                if let Some((_mx, _my, mw, mh)) = get_monitor_rect(hwnd) {
+                    (0, 0, mw, mh)
+                } else {
+                    let ppp = ctx.pixels_per_point();
+                    let s = ctx.screen_rect();
+                    (0, 0, (s.width() * ppp).round() as i32, (s.height() * ppp).round() as i32)
+                }
+            } else {
+                let ppp = ctx.pixels_per_point();
+                let s = ctx.screen_rect();
+                (0, 0, (s.width() * ppp).round() as i32, (s.height() * ppp).round() as i32)
+            }
+        } else {
+            let ppp = ctx.pixels_per_point();
+            (
+                (rect.left() * ppp).round() as i32,
+                (rect.top() * ppp).round() as i32,
+                (rect.width() * ppp).round() as i32,
+                (rect.height() * ppp).round() as i32,
+            )
+        };
 
         self.with_engine(|e| {
             if let Some(host) = e.host.as_mut() {
@@ -1838,13 +1947,30 @@ impl PotRustApp {
         });
     }
 
-    fn render_video_viewport(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+    fn render_video_viewport(
+        &mut self,
+        ui: &mut egui::Ui,
+        ctx: &egui::Context,
+        pure_fullscreen: bool,
+    ) {
         let rect = ui.available_rect_before_wrap();
         let resp = ui.allocate_rect(rect, Sense::click());
-        ui.painter().rect_filled(rect, CornerRadius::ZERO, BG_VIDEO);
+
+        // When idle with Mica/MicaAlt enabled, leave the viewport FULLY TRANSPARENT so native Mica shines through!
+        let idle_bg = if !self.snapshot.has_media
+            && !self.fullscreen
+            && self.config.backdrop != BackdropMode::SolidDark
+        {
+            Color32::TRANSPARENT
+        } else {
+            BG_VIDEO
+        };
+        if idle_bg != Color32::TRANSPARENT {
+            ui.painter().rect_filled(rect, CornerRadius::ZERO, idle_bg);
+        }
 
         if self.snapshot.backend == RenderBackend::D3d11GpuNext {
-            self.sync_win32_host_geometry(ctx, rect);
+            self.sync_win32_host_geometry(ctx, rect, pure_fullscreen);
         }
 
         if let Some(err) = self.init_error.clone() {
@@ -1893,40 +2019,47 @@ impl PotRustApp {
                 }
             }
         } else {
+            // Crisp minimal Fluent/Mica idle canvas
             let center = rect.center();
+            ui.painter().circle_filled(
+                center - Vec2::new(0.0, 36.0),
+                44.0,
+                Color32::from_rgba_unmultiplied(245, 184, 46, 22),
+            );
             ui.painter().circle_stroke(
                 center - Vec2::new(0.0, 36.0),
                 42.0,
-                Stroke::new(2.5_f32, ACCENT_GOLD),
+                Stroke::new(2.0_f32, ACCENT_GOLD),
             );
             let tri = vec![
-                center + Vec2::new(-12.0, -54.0),
-                center + Vec2::new(22.0, -36.0),
-                center + Vec2::new(-12.0, -18.0),
+                center + Vec2::new(-11.0, -53.0),
+                center + Vec2::new(21.0, -36.0),
+                center + Vec2::new(-11.0, -19.0),
             ];
             ui.painter()
                 .add(egui::Shape::convex_polygon(tri, ACCENT_GOLD, Stroke::NONE));
             ui.painter().text(
                 center + Vec2::new(0.0, 26.0),
                 Align2::CENTER_CENTER,
-                "PotRust 播放器 v0.2",
-                FontId::proportional(20.0),
+                "PotRust 播放器",
+                FontId::proportional(21.0),
                 TEXT_PRIMARY,
             );
             ui.painter().text(
-                center + Vec2::new(0.0, 52.0),
+                center + Vec2::new(0.0, 54.0),
                 Align2::CENTER_CENTER,
                 format!(
-                    "当前后端: {}  ·  拖放视频或字幕到此处  ·  Ctrl+O 打开",
-                    self.snapshot.backend.label()
+                    "{}  ·  {}  ·  拖放视频或字幕到此处播放",
+                    self.config.backdrop.label(),
+                    self.snapshot.backend.label(),
                 ),
                 FontId::proportional(12.0),
-                TEXT_MUTED,
+                TEXT_SECONDARY,
             );
 
             egui::Area::new(Id::new("idle_buttons_area"))
                 .order(Order::Middle)
-                .fixed_pos(center + Vec2::new(-112.0, 74.0))
+                .fixed_pos(center + Vec2::new(-112.0, 78.0))
                 .show(ctx, |ui| {
                     ui.horizontal(|ui| {
                         let open_btn = egui::Button::new(
@@ -1949,7 +2082,6 @@ impl PotRustApp {
                 });
         }
 
-        // OpenGL-only floating overlays (in D3D11 mode, status pill lives inside top bar so zero clipping!)
         if self.snapshot.backend == RenderBackend::OpenGlOverlay {
             if let Some(err) = &self.snapshot.last_error {
                 egui::Area::new(Id::new("playback_err_toast"))
@@ -2015,7 +2147,7 @@ impl PotRustApp {
                     .button(if self.fullscreen {
                         "退出全屏 (Esc)"
                     } else {
-                        "全屏 (Enter)"
+                        "全屏 (F11 / Enter)"
                     })
                     .clicked()
                 {
@@ -2071,14 +2203,11 @@ impl PotRustApp {
                     self.osd = None;
                 }
             }
-        } else {
-            // In D3D11 mode expire OSD cleanly too
-            if let Some(toast) = &self.osd {
-                if Instant::now() >= toast.expires_at {
-                    self.osd = None;
-                } else {
-                    ctx.request_repaint_after(Duration::from_millis(100));
-                }
+        } else if let Some(toast) = &self.osd {
+            if Instant::now() >= toast.expires_at {
+                self.osd = None;
+            } else {
+                ctx.request_repaint_after(Duration::from_millis(100));
             }
         }
 
@@ -2115,7 +2244,18 @@ impl PotRustApp {
 }
 
 impl eframe::App for PotRustApp {
+    fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
+        if !self.fullscreen && self.config.backdrop != BackdropMode::SolidDark {
+            [0.0, 0.0, 0.0, 0.0]
+        } else {
+            [0.0, 0.0, 0.0, 1.0]
+        }
+    }
+
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        // Clear previous frame's hover hint before rendering widgets
+        self.hover_hint = None;
+
         if let Some(target_backend) = self.pending_backend_switch.take() {
             self.switch_backend_now(target_backend, ctx);
         }
@@ -2128,10 +2268,15 @@ impl eframe::App for PotRustApp {
             }
         }
 
+        // Real pointer movement detection (>2px delta avoids phantom wakeups)
         let cur_mouse = ctx.input(|i| i.pointer.hover_pos());
-        if cur_mouse != self.last_mouse_pos {
+        if let (Some(cur), Some(prev)) = (cur_mouse, self.last_mouse_pos) {
+            if (cur - prev).length() > 2.0 {
+                self.last_mouse_pos = Some(cur);
+                self.last_mouse_move = Instant::now();
+            }
+        } else if cur_mouse.is_some() && self.last_mouse_pos.is_none() {
             self.last_mouse_pos = cur_mouse;
-            self.last_mouse_move = Instant::now();
         }
 
         self.drain_win32_host_events(ctx);
@@ -2164,7 +2309,6 @@ impl eframe::App for PotRustApp {
             }
         }
 
-        // Periodic resume position save every 3s during active playback
         if self.snapshot.has_media
             && !self.snapshot.paused
             && self.last_resume_save.elapsed() > Duration::from_secs(3)
@@ -2177,28 +2321,43 @@ impl eframe::App for PotRustApp {
         self.flush_config_if_needed(false);
 
         let show_chrome = !self.fullscreen || self.last_mouse_move.elapsed() < Duration::from_secs(2);
+        let pure_fullscreen = self.fullscreen && !show_chrome;
         let screen = ctx.screen_rect();
+        let bar_bg = if self.fullscreen {
+            bg_bar_glass()
+        } else {
+            bg_bar_for(self.config.backdrop)
+        };
+        let panel_bg = bg_panel_for(self.config.backdrop);
+        let border_col = border_for(self.config.backdrop);
 
         if !self.fullscreen || self.snapshot.backend == RenderBackend::D3d11GpuNext {
-            // Docked chrome (always non-overlapping in D3D11 zero-copy mode so swapchain never clips HUD!)
             if show_chrome {
                 egui::TopBottomPanel::top("top_bar")
-                    .exact_height(34.0)
+                    .exact_height(36.0)
                     .frame(
                         egui::Frame::NONE
-                            .fill(BG_BAR)
-                            .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE)),
+                            .fill(bar_bg)
+                            .stroke(if self.fullscreen {
+                                Stroke::NONE
+                            } else {
+                                Stroke::new(1.0_f32, border_col)
+                            }),
                     )
                     .show(ctx, |ui| {
                         self.render_top_bar(ui, ctx);
                     });
 
                 egui::TopBottomPanel::bottom("bottom_bar")
-                    .exact_height(58.0)
+                    .exact_height(68.0)
                     .frame(
                         egui::Frame::NONE
-                            .fill(BG_BAR)
-                            .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE)),
+                            .fill(bar_bg)
+                            .stroke(if self.fullscreen {
+                                Stroke::NONE
+                            } else {
+                                Stroke::new(1.0_f32, border_col)
+                            }),
                     )
                     .show(ctx, |ui| {
                         self.render_bottom_bar(ui, ctx);
@@ -2212,25 +2371,24 @@ impl eframe::App for PotRustApp {
                     .resizable(true)
                     .frame(
                         egui::Frame::NONE
-                            .fill(BG_PANEL)
-                            .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE)),
+                            .fill(panel_bg)
+                            .stroke(Stroke::new(1.0_f32, border_col)),
                     )
                     .show(ctx, |ui| {
-                        self.render_side_panel(ui);
+                        self.render_side_panel(ui, ctx);
                     });
             }
 
             egui::CentralPanel::default()
-                .frame(egui::Frame::NONE.fill(BG_VIDEO))
+                .frame(egui::Frame::NONE.fill(Color32::TRANSPARENT))
                 .show(ctx, |ui| {
-                    self.render_video_viewport(ui, ctx);
+                    self.render_video_viewport(ui, ctx, pure_fullscreen);
                 });
         } else {
-            // OpenGL fullscreen: translucent floating chrome directly over video
             egui::CentralPanel::default()
                 .frame(egui::Frame::NONE.fill(BG_VIDEO))
                 .show(ctx, |ui| {
-                    self.render_video_viewport(ui, ctx);
+                    self.render_video_viewport(ui, ctx, pure_fullscreen);
                 });
 
             if show_chrome {
@@ -2246,10 +2404,10 @@ impl eframe::App for PotRustApp {
 
                 egui::Area::new(Id::new("fs_bottom_bar"))
                     .order(Order::Foreground)
-                    .fixed_pos(Pos2::new(screen.left(), screen.bottom() - 62.0))
+                    .fixed_pos(Pos2::new(screen.left(), screen.bottom() - 68.0))
                     .show(ctx, |ui| {
                         egui::Frame::NONE.fill(bg_bar_glass()).show(ui, |ui| {
-                            ui.set_min_size(Vec2::new(screen.width(), 62.0));
+                            ui.set_min_size(Vec2::new(screen.width(), 68.0));
                             self.render_bottom_bar(ui, ctx);
                         });
                     });
@@ -2259,7 +2417,7 @@ impl eframe::App for PotRustApp {
         if self.snapshot.has_media && !self.snapshot.paused {
             ctx.request_repaint_after(Duration::from_millis(16));
         } else if self.fullscreen && show_chrome {
-            ctx.request_repaint_after(Duration::from_millis(250));
+            ctx.request_repaint_after(Duration::from_millis(200));
         }
     }
 
@@ -2291,17 +2449,34 @@ fn sanitize_filename(name: &str) -> String {
         .collect()
 }
 
-fn apply_potplayer_theme(ctx: &egui::Context) {
+fn apply_potplayer_theme(ctx: &egui::Context, backdrop: BackdropMode) {
     let mut style = (*ctx.style()).clone();
     let mut visuals = egui::Visuals::dark();
-    visuals.panel_fill = BG_PANEL;
-    visuals.window_fill = BG_BAR;
-    visuals.extreme_bg_color = Color32::from_rgb(13, 14, 18);
-    visuals.widgets.noninteractive.bg_fill = BG_BAR;
+    let is_mica = backdrop != BackdropMode::SolidDark;
+    visuals.panel_fill = if is_mica {
+        Color32::TRANSPARENT
+    } else {
+        BG_SOLID_PANEL
+    };
+    visuals.window_fill = bg_bar_for(backdrop);
+    visuals.extreme_bg_color = if is_mica {
+        Color32::from_rgba_unmultiplied(12, 13, 18, 128)
+    } else {
+        Color32::from_rgb(13, 14, 18)
+    };
+    visuals.widgets.noninteractive.bg_fill = Color32::TRANSPARENT;
     visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0_f32, TEXT_PRIMARY);
-    visuals.widgets.inactive.bg_fill = Color32::from_rgb(35, 38, 48);
+    visuals.widgets.inactive.bg_fill = if is_mica {
+        Color32::from_rgba_unmultiplied(255, 255, 255, 18)
+    } else {
+        Color32::from_rgb(35, 38, 48)
+    };
     visuals.widgets.inactive.fg_stroke = Stroke::new(1.0_f32, TEXT_PRIMARY);
-    visuals.widgets.hovered.bg_fill = Color32::from_rgb(48, 52, 66);
+    visuals.widgets.hovered.bg_fill = if is_mica {
+        Color32::from_rgba_unmultiplied(255, 255, 255, 34)
+    } else {
+        Color32::from_rgb(48, 52, 66)
+    };
     visuals.widgets.active.bg_fill = ACCENT_GOLD;
     visuals.widgets.active.fg_stroke = Stroke::new(1.0_f32, Color32::from_rgb(15, 16, 20));
     visuals.selection.bg_fill = ACCENT_GOLD.gamma_multiply(0.32);
