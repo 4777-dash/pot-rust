@@ -126,6 +126,7 @@ impl Playlist {
         self.current = None;
     }
 
+    #[cfg(test)]
     pub fn move_item(&mut self, from: usize, to: usize) {
         if from >= self.items.len() || to >= self.items.len() || from == to {
             return;

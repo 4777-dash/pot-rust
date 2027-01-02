@@ -212,14 +212,6 @@ impl RepeatMode {
             RepeatMode::None => "顺序播放",
         }
     }
-
-    pub fn badge(self) -> &'static str {
-        match self {
-            RepeatMode::All => "循环:列表",
-            RepeatMode::One => "循环:单曲",
-            RepeatMode::None => "循环:顺序",
-        }
-    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

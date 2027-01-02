@@ -1,6 +1,6 @@
 [package]
 name = "pot-rust"
-version = "0.2.1"
+version = "0.3.0"
 edition = "2021"
 description = "Lightweight PotPlayer-inspired media player in Rust powered by eframe and libmpv with D3D11 gpu-next zero-copy, HDR, and Windows 11 Mica"
 

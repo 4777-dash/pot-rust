@@ -3,6 +3,7 @@
 mod app;
 mod config;
 mod engine;
+mod icons;
 mod mpv_ffi;
 mod playlist;
 mod shortcuts;

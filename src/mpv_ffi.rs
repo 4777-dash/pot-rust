@@ -64,6 +64,13 @@ pub struct MpvEventEndFile {
 }
 
 #[repr(C)]
+pub struct MpvEventProperty {
+    pub name: *const c_char,
+    pub format: c_int,
+    pub data: *mut c_void,
+}
+
+#[repr(C)]
 pub struct MpvRenderParam {
     pub param_type: c_int,
     pub data: *mut c_void,
@@ -91,6 +98,10 @@ type FnInitialize = unsafe extern "C" fn(*mut MpvHandle) -> c_int;
 type FnTerminateDestroy = unsafe extern "C" fn(*mut MpvHandle);
 type FnSetOptionString = unsafe extern "C" fn(*mut MpvHandle, *const c_char, *const c_char) -> c_int;
 type FnCommand = unsafe extern "C" fn(*mut MpvHandle, *mut *const c_char) -> c_int;
+type FnCommandAsync =
+    unsafe extern "C" fn(*mut MpvHandle, u64, *mut *const c_char) -> c_int;
+type FnObserveProperty =
+    unsafe extern "C" fn(*mut MpvHandle, u64, *const c_char, c_int) -> c_int;
 type FnSetProperty = unsafe extern "C" fn(*mut MpvHandle, *const c_char, c_int, *mut c_void) -> c_int;
 type FnSetPropertyString =
     unsafe extern "C" fn(*mut MpvHandle, *const c_char, *const c_char) -> c_int;
@@ -118,6 +129,8 @@ pub struct MpvApi {
     pub terminate_destroy: FnTerminateDestroy,
     pub set_option_string: FnSetOptionString,
     pub command: FnCommand,
+    pub command_async: FnCommandAsync,
+    pub observe_property: FnObserveProperty,
     pub set_property: FnSetProperty,
     pub set_property_string: FnSetPropertyString,
     pub get_property: FnGetProperty,
@@ -178,6 +191,8 @@ impl MpvApi {
             terminate_destroy: sym!(b"mpv_terminate_destroy\0", FnTerminateDestroy),
             set_option_string: sym!(b"mpv_set_option_string\0", FnSetOptionString),
             command: sym!(b"mpv_command\0", FnCommand),
+            command_async: sym!(b"mpv_command_async\0", FnCommandAsync),
+            observe_property: sym!(b"mpv_observe_property\0", FnObserveProperty),
             set_property: sym!(b"mpv_set_property\0", FnSetProperty),
             set_property_string: sym!(b"mpv_set_property_string\0", FnSetPropertyString),
             get_property: sym!(b"mpv_get_property\0", FnGetProperty),
@@ -349,6 +364,29 @@ impl MpvApi {
             Err(format!("command({args:?}): {}", self.format_err(rc)))
         } else {
             Ok(())
+        }
+    }
+
+    pub fn command_args_async(&self, handle: *mut MpvHandle, args: &[&str]) -> Result<(), String> {
+        let cstrings: Vec<CString> = args
+            .iter()
+            .map(|a| CString::new(*a).map_err(|e| e.to_string()))
+            .collect::<Result<_, _>>()?;
+        let mut ptrs: Vec<*const c_char> = cstrings.iter().map(|s| s.as_ptr()).collect();
+        ptrs.push(ptr::null());
+        let rc = unsafe { (self.command_async)(handle, 0, ptrs.as_mut_ptr()) };
+        if rc < 0 {
+            Err(format!("command_async({args:?}): {}", self.format_err(rc)))
+        } else {
+            Ok(())
+        }
+    }
+
+    pub fn observe(&self, handle: *mut MpvHandle, userdata: u64, name: &str, format: c_int) {
+        if let Ok(cname) = CString::new(name) {
+            unsafe {
+                let _ = (self.observe_property)(handle, userdata, cname.as_ptr(), format);
+            }
         }
     }
 }
